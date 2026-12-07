@@ -595,7 +595,8 @@ tests are not written against a moving target. 1b and 1c build on it in that ord
 | Risk | Mitigation |
 |---|---|
 | Tool results dominate snippets (~40 % of corpus) | `role`/`kind`/`tool` filters; pins first; snippet width tuned in step 5. |
-| Cross-project leakage | Default scope is cwd + toplevel + exact shared root. **Subagents inheriting the shared root are the real vector** (4 of 8) — inherent to decision 3, not a bug. |
+| Cross-project leakage | Default scope is cwd + toplevel + exact shared root. **Subagents inheriting the shared root are the real vector** (4 of 8) — inherent to decision 3, not a bug. **`log_read` and `log_query` are deliberately NOT scope-filtered** (rev 7 decision, code review item 7): a raw SQL tool that silently filters lies to the model, and `log_read` only resolves ids the model was already given. `select * from sessions` is therefore a cross-project enumeration path — accepted, because the corpus is the user's own and §11's concern is prompt pollution, not confidentiality. Stated in the tool descriptions instead. |
+| The extension going quietly dead | Found by the rev 7 adversarial code review, all fixed before the symlink: a failed open was permanent once `journal_mode = WAL` lost a lock race before `busy_timeout` existed; an unsettled worker build hung every tool call forever while reporting `warming`; a one-shot deferred pin sync lost its race silently. The review itself is not kept — its findings are pinned by the tests listed in §9.1. |
 | Secrets surfaced by an accidental search | §8.3 index-copy redaction; `log_read` verbatim by design. |
 | Corpus growth (3.8 s at 17.4 M chars) | Worker-thread in-place rebuild; 10× is ~40 s, off the main thread. |
 | Index and log disagree after an exotic rewrite | `tail_hash` + `entries` cursor; `log_read` bypasses the index anyway. |

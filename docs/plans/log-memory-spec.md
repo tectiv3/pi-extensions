@@ -393,6 +393,13 @@ starts indexing them is visible.
   nothing looks wrong. The same invariant applies to §5.4: a failed corpus scan is not an empty one.
   The rescan is: scan → `delete from pins where path not in (<scan set>) and path like <root esc>` per
   scanned root → delete-by-path → insert, all under one `BEGIN IMMEDIATE`.
+  **Implementation note (rev 7).** The guard is *"the root could not be listed"*, not *"the scan set
+  is empty"*, and the diff is done in JS over row ids per root, so no `not in ()` is ever built. That
+  is required for the two behaviours to coexist: "a pin file deleted from disk loses its rows" must
+  still hold when it was the last pin in that root, while a missing or unreadable root must delete
+  nothing. A root that lists cleanly and holds zero `.md` files is the legitimate "all pins deleted"
+  case and does remove that root's rows. `like` patterns escape `_` and `%` in the root path;
+  unescaped, `/home/ubuntu/my_proj` wildcard-bleeds onto `myXproj` (verified).
 - **No frontmatter** — the `memory` skill mandates plain markdown and serena shares these dirs.
   Refs are a trailing line inside the body:
 
@@ -407,7 +414,11 @@ starts indexing them is visible.
 ### 8.2 Ref resolution
 
 Session ids are UUIDv7, so the first 32 bits are a millisecond timestamp: **8 hex chars collide**
-(14 keys / 30 sessions measured). Refs use ≥12 hex chars (`01a0c11e-3f44`) or the full id, resolved by
+(14 keys / 30 sessions measured at rev 2; **19 collisions covering 41 of 120 ids — 34 %** at rev 7).
+12-hex and 16-hex prefixes were unique for all 120, so the ≥12 floor is exactly right on this corpus.
+Note that the live pin store contains **0 `refs:` lines** (0 in the retired `~/.pi/memory` tree too), so
+resolution is exercised only by unit tests until step 5/6 write refs. Refs use ≥12 hex chars
+(`01a0c11e-3f44`) or the full id, resolved by
 unique prefix. An ambiguous prefix in `log_read` returns candidate ids instead of guessing. A ref
 resolving to nothing is reported as `dangling` by `/log pins`; the injected index does not validate
 per turn.

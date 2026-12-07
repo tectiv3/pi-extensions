@@ -1,0 +1,569 @@
+/**
+ * §5 — the corpus scan: which files exist, and what a `sessions` row needs.
+ *
+ * Two rules shape this file:
+ *
+ * - **Corpus roots are configuration, not the live session dir** (§5). They
+ *   default to `~/.pi/agent/sessions` and `~/.pi/agent/subagents` and are
+ *   overridable through `LOGMEM_SESSIONS_DIR` / `LOGMEM_SUBAGENTS_DIR` so the
+ *   §9 eval's throwaway sessions never enter the corpus.
+ * - **A failed scan is not an empty one** (§8.1, §5.4). Every failure that makes
+ *   the corpus incomplete is returned in `errors`; an empty `sessions` array
+ *   with a non-empty `errors` array is a broken scan, and `store/rebuild.ts`
+ *   refuses to delete anything on the strength of it.
+ *
+ * The scan reads each file completely, but parses only the lines it needs
+ * (header, `session_info`, system messages), because the entry text matters to
+ * `store/rebuild.ts` and nothing here: measured 255 ms for the 51 MB, 105-file
+ * corpus. Line iteration is shared with the rebuild so `seq`, `entries` and
+ * `offset` cannot drift apart.
+ */
+
+import { spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import * as fs from 'node:fs'
+import * as path from 'node:path'
+
+import { agentDir } from './schema.ts'
+
+export type Corpus = 'session' | 'subagent'
+
+export interface SessionRecord {
+    /** Header session id — not the filename stem (they differ on every subagent). */
+    id: string
+    path: string
+    corpus: Corpus
+    cwd: string
+    /** Session-dir token for the session corpus; parent's token, else encoded cwd. */
+    project: string
+    toplevel: string | null
+    name: string | null
+    started: string | null
+    ended: string | null
+    /** Fork `parentSession` path resolved to an id, or `.meta.parentSessionId`. */
+    parent: string | null
+    agent: string | null
+    bytes: number
+    mtime: number
+}
+
+export interface ScanError {
+    path: string
+    reason: string
+}
+
+export interface ScanCounts {
+    /** `<runId>.meta` with no `<runId>.jsonl` — normal, counted, not an error (§5). */
+    metaWithoutJsonl: number
+    /** `<runId>.async` with no `transcript.jsonl` — normal, counted, not an error (§5). */
+    asyncWithoutJsonl: number
+    /** System messages carrying a non-empty `sections` map; ~64 on the live corpus (§7). */
+    sections: number
+    /** Files with no complete line yet: skipped, not an error (a session being created). */
+    skipped: number
+}
+
+export interface ScanRoot {
+    path: string
+    corpus: Corpus
+    present: boolean
+}
+
+export interface ScanResult {
+    sessions: SessionRecord[]
+    /** Non-empty means the corpus is incomplete; callers must not treat it as empty. */
+    errors: ScanError[]
+    counts: ScanCounts
+    roots: ScanRoot[]
+}
+
+export interface ScanOptions {
+    sessionsRoot?: string
+    subagentsRoot?: string
+    /** Injectable so the derivation is testable without a real repository. */
+    toplevel?: (cwd: string) => string | null
+}
+
+/** §5's roots, deliberately independent of `ctx.sessionManager.getSessionDir()`. */
+export function defaultSessionsRoot(): string {
+    const override = process.env.LOGMEM_SESSIONS_DIR
+    return override ? path.resolve(override) : path.join(agentDir(), 'sessions')
+}
+
+export function defaultSubagentsRoot(): string {
+    const override = process.env.LOGMEM_SUBAGENTS_DIR
+    return override ? path.resolve(override) : path.join(agentDir(), 'subagents')
+}
+
+/**
+ * The session-dir token pi uses for a cwd: `/home/ubuntu/code/x` is the directory
+ * `--home-ubuntu-code-x--`, so the token is `home-ubuntu-code-x` (§4).
+ */
+export function encodeProject(cwd: string): string {
+    return cwd.replace(/^\/+/, '').replace(/\/+/g, '-')
+}
+
+/** One `\n`-terminated line. A partial trailing line is never yielded (§5.3). */
+export interface LineRef {
+    seq: number
+    start: number
+    end: number
+}
+
+export function* completeLines(buf: Buffer): Generator<LineRef> {
+    let start = 0
+    let seq = 0
+    while (start < buf.length) {
+        const end = buf.indexOf(0x0a, start)
+        if (end === -1) return
+        yield { seq, start, end }
+        seq += 1
+        start = end + 1
+    }
+}
+
+/** sha1 of the ≤256 bytes preceding `offset` (§4 `tail_hash`, §5.3). */
+export function tailHash(buf: Buffer, offset: number): string {
+    return createHash('sha1')
+        .update(buf.subarray(Math.max(0, offset - 256), offset))
+        .digest('hex')
+}
+
+export interface FileScan {
+    header: Record<string, unknown> | null
+    /** Last `session_info` name in the file, if any. */
+    name: string | null
+    /** Timestamp of the last complete line. */
+    ended: string | null
+    /** System messages with a non-empty `sections` map (§7's tripwire). */
+    sections: number
+    /** Bytes consumed through the last complete `\n`; 0 for a file with none. */
+    offset: number
+    /** Complete lines through `offset`; the next `seq` (§5.3 `entries`). */
+    entries: number
+    tailHash: string
+    bytes: number
+    mtime: number
+}
+
+const NEEDLE_SYSTEM = Buffer.from('"role":"system"')
+const NEEDLE_INFO = Buffer.from('"session_info"')
+/** The entry timestamp is an early field on every entry type, well within this. */
+const TIMESTAMP_HEAD = 512
+
+/**
+ * Reads one corpus file once and derives everything `sessions` needs. Only the
+ * lines that can contribute (header, `session_info`, system messages, the last
+ * line) are JSON-parsed; the rest are only searched for the two needles.
+ */
+export function readSessionFile(filePath: string): FileScan {
+    const buf = fs.readFileSync(filePath)
+    const info = fs.statSync(filePath)
+    let header: Record<string, unknown> | null = null
+    let name: string | null = null
+    let ended: string | null = null
+    let sections = 0
+    let entries = 0
+    let offset = 0
+    let last: LineRef | null = null
+
+    for (const line of completeLines(buf)) {
+        entries += 1
+        offset = line.end + 1
+        last = line
+        if (line.end === line.start) continue
+        const slice = buf.subarray(line.start, line.end)
+        if (header === null) {
+            const parsed = parseLine(slice)
+            if (parsed?.type === 'session') header = parsed
+        }
+        if (slice.includes(NEEDLE_SYSTEM)) {
+            const parsed = parseLine(slice)
+            const message = isRecord(parsed?.message) ? parsed.message : null
+            if (message?.role === 'system' && hasSections(message.sections)) sections += 1
+        }
+        if (slice.includes(NEEDLE_INFO)) {
+            const parsed = parseLine(slice)
+            if (parsed?.type === 'session_info' && typeof parsed.name === 'string') {
+                name = parsed.name
+            }
+        }
+    }
+
+    if (last !== null) {
+        ended = timestampOf(buf, last)
+    }
+    return {
+        header,
+        name,
+        ended,
+        sections,
+        offset,
+        entries,
+        tailHash: tailHash(buf, offset),
+        bytes: info.size,
+        mtime: Math.floor(info.mtimeMs),
+    }
+}
+
+/**
+ * `git -C <cwd> rev-parse --show-toplevel`, or `null` for a non-repository, a
+ * missing cwd or a machine without git. Bounded: a hung git must not hang a scan.
+ */
+export function gitToplevel(cwd: string): string | null {
+    if (!cwd || !fs.existsSync(cwd)) return null
+    const result = spawnSync('git', ['-C', cwd, 'rev-parse', '--show-toplevel'], {
+        encoding: 'utf8',
+        timeout: 2000,
+        stdio: ['ignore', 'pipe', 'ignore'],
+    })
+    if (result.error || result.status !== 0) return null
+    const top = result.stdout.trim()
+    return top.length > 0 ? top : null
+}
+
+export function scanCorpus(options: ScanOptions = {}): ScanResult {
+    const sessionsRoot = path.resolve(options.sessionsRoot ?? defaultSessionsRoot())
+    const subagentsRoot = path.resolve(options.subagentsRoot ?? defaultSubagentsRoot())
+    const resolveToplevel = memoise(options.toplevel ?? gitToplevel)
+    const errors: ScanError[] = []
+    const counts: ScanCounts = {
+        metaWithoutJsonl: 0,
+        asyncWithoutJsonl: 0,
+        sections: 0,
+        skipped: 0,
+    }
+    const roots: ScanRoot[] = []
+
+    const sessionFiles = collectRoot(sessionsRoot, 'session', roots, errors)
+    const subagentFiles = collectRoot(subagentsRoot, 'subagent', roots, errors)
+
+    const records: SessionRecord[] = []
+    // A fork records its parent as a *path*; ids are what `parent` means, so the
+    // path is resolved in a second pass once every id is known.
+    const forkParents: Array<{ record: SessionRecord; parentSession: string | null }> = []
+
+    for (const file of sessionFiles?.jsonl ?? []) {
+        const scan = readFile(file, counts, errors)
+        if (scan === null) continue
+        const header = scan.header
+        if (header === null) {
+            errors.push({
+                path: file,
+                reason: 'no session header (first line is not {"type":"session"})',
+            })
+            continue
+        }
+        const cwd = typeof header.cwd === 'string' ? header.cwd : ''
+        const record: SessionRecord = {
+            id: headerId(header) ?? idFromFileStem(file),
+            path: file,
+            corpus: 'session',
+            cwd,
+            project: projectFromDir(sessionsRoot, file) ?? encodeProject(cwd),
+            toplevel: null,
+            name: scan.name,
+            started: typeof header.timestamp === 'string' ? header.timestamp : null,
+            ended: scan.ended,
+            parent: null,
+            agent: null,
+            bytes: scan.bytes,
+            mtime: scan.mtime,
+        }
+        records.push(record)
+        forkParents.push({
+            record,
+            parentSession:
+                typeof header.parentSession === 'string' ? header.parentSession : null,
+        })
+    }
+
+    for (const file of subagentFiles?.jsonl ?? []) {
+        const scan = readFile(file, counts, errors)
+        if (scan === null) continue
+        const async = asyncDirOf(file)
+        const meta =
+            async === null ? readMeta(file, subagentFiles?.meta ?? new Set(), errors) : null
+        // §5's other join. Every `.async` dir on this box lacks a `status.json`, so the
+        // read is best-effort and contributes an id fallback only: the transcript header
+        // already carries cwd/project, and no parent id is recorded here at all.
+        const status = async === null ? null : readJson(path.join(async, 'status.json'))
+        const header = scan.header
+        const cwd = typeof header?.cwd === 'string' ? header.cwd : ''
+        const record: SessionRecord = {
+            // §5: the header id comes from `.meta.sessionHeaderId` when present,
+            // else the file's own first line. The filename stem is wrong on all 8.
+            id:
+                stringOrNull(meta?.sessionHeaderId) ??
+                headerId(header) ??
+                stringOrNull(status?.runId) ??
+                idFromFileStem(file),
+            path: file,
+            corpus: 'subagent',
+            cwd,
+            project: encodeProject(cwd),
+            toplevel: null,
+            name: scan.name,
+            started:
+                typeof header?.timestamp === 'string'
+                    ? header.timestamp
+                    : stringOrNull(meta?.startedAt),
+            ended: scan.ended,
+            // No parent id is recorded next to an async transcript, so only the
+            // classic `.meta` join can supply one (§5).
+            parent: async === null ? stringOrNull(meta?.parentSessionId) : null,
+            agent: async === null ? stringOrNull(meta?.agent) : null,
+            bytes: scan.bytes,
+            mtime: scan.mtime,
+        }
+        records.push(record)
+    }
+
+    countOrphans(subagentFiles, counts)
+
+    return {
+        sessions: finish(records, forkParents, resolveToplevel, errors),
+        errors,
+        counts,
+        roots,
+    }
+}
+
+/** Resolution pass: parent links, inherited cwd/project, git toplevel, dedup. */
+function finish(
+    records: SessionRecord[],
+    forkParents: Array<{ record: SessionRecord; parentSession: string | null }>,
+    resolveToplevel: (cwd: string) => string | null,
+    errors: ScanError[]
+): SessionRecord[] {
+    const byId = new Map<string, SessionRecord>()
+    const byPath = new Map<string, string>()
+    const unique: SessionRecord[] = []
+    for (const record of records) {
+        const previous = byId.get(record.id)
+        if (previous !== undefined) {
+            // Two files, one id: keep the newer one and surface the conflict. A
+            // silent pick would make `/log` answer from a stale copy forever.
+            errors.push({
+                path: record.path,
+                reason: `duplicate session id ${record.id} (also ${previous.path})`,
+            })
+            if (record.mtime > previous.mtime) {
+                unique[unique.indexOf(previous)] = record
+                byId.set(record.id, record)
+                byPath.set(record.path, record.id)
+            }
+            continue
+        }
+        byId.set(record.id, record)
+        byPath.set(record.path, record.id)
+        unique.push(record)
+    }
+
+    for (const { record, parentSession } of forkParents) {
+        if (parentSession === null) continue
+        const parentPath = path.resolve(parentSession)
+        record.parent = byPath.get(parentPath) ?? null
+    }
+
+    for (const record of unique) {
+        if (record.corpus !== 'subagent' || record.parent === null) continue
+        const parent = byId.get(record.parent)
+        if (parent === undefined) continue
+        // §4/§11: a subagent inherits the parent session's cwd and project, which is
+        // why 4 of 8 measured subagents are visible from the shared root.
+        record.cwd = parent.cwd
+        record.project = parent.project
+    }
+
+    for (const record of unique) {
+        record.toplevel = record.cwd.length > 0 ? resolveToplevel(record.cwd) : null
+    }
+    return unique
+}
+
+interface CollectedFiles {
+    jsonl: string[]
+    meta: Set<string>
+    async: string[]
+}
+
+/** Walks one corpus root; a missing root is normal, an unreadable one is an error. */
+function collectRoot(
+    root: string,
+    corpus: Corpus,
+    roots: ScanRoot[],
+    errors: ScanError[]
+): CollectedFiles | null {
+    const found: CollectedFiles = { jsonl: [], meta: new Set(), async: [] }
+    let present = true
+    try {
+        fs.statSync(root)
+    } catch (error) {
+        present = false
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+            errors.push({ path: root, reason: reason(error) })
+        }
+    }
+    roots.push({ path: root, corpus, present })
+    if (!present) return null
+    walk(root, found, errors)
+    return found
+}
+
+function walk(dir: string, found: CollectedFiles, errors: ScanError[]): void {
+    let entries: fs.Dirent[]
+    try {
+        entries = fs.readdirSync(dir, { withFileTypes: true })
+    } catch (error) {
+        // An unreadable directory silently drops its files; §8.1's invariant says
+        // that must be visible, not inferred from a smaller count.
+        errors.push({ path: dir, reason: reason(error) })
+        return
+    }
+    for (const entry of entries) {
+        const target = path.join(dir, entry.name)
+        if (entry.isDirectory()) {
+            if (entry.name.endsWith('.async')) found.async.push(target)
+            walk(target, found, errors)
+        } else if (entry.isFile()) {
+            if (entry.name.endsWith('.jsonl')) found.jsonl.push(target)
+            else if (entry.name.endsWith('.meta')) found.meta.add(target)
+        }
+    }
+}
+
+function readFile(file: string, counts: ScanCounts, errors: ScanError[]): FileScan | null {
+    try {
+        const scan = readSessionFile(file)
+        counts.sections += scan.sections
+        if (scan.entries === 0) {
+            counts.skipped += 1
+            return null
+        }
+        return scan
+    } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+            // Listed a moment ago and gone now: a normal append/rotation race, not
+            // evidence that the corpus is broken.
+            counts.skipped += 1
+            return null
+        }
+        errors.push({ path: file, reason: reason(error) })
+        return null
+    }
+}
+
+function countOrphans(found: CollectedFiles | null, counts: ScanCounts): void {
+    if (found === null) return
+    const jsonl = new Set(found.jsonl)
+    for (const meta of found.meta) {
+        const stem = meta.slice(0, -'.meta'.length)
+        if (!jsonl.has(`${stem}.jsonl`)) counts.metaWithoutJsonl += 1
+    }
+    for (const dir of found.async) {
+        if (!jsonl.has(path.join(dir, 'transcript.jsonl'))) counts.asyncWithoutJsonl += 1
+    }
+}
+
+/** `<runId>.async` when `file` is a transcript inside one, else `null`. */
+function asyncDirOf(file: string): string | null {
+    const dir = path.dirname(file)
+    return path.basename(dir).endsWith('.async') ? dir : null
+}
+
+function readMeta(
+    file: string,
+    metas: Set<string>,
+    errors: ScanError[]
+): Record<string, unknown> | null {
+    const stem = file.slice(0, -'.jsonl'.length)
+    const metaPath = `${stem}.meta`
+    // A `.meta` without a `.jsonl` is normal (§5); the reverse is what we read.
+    if (!metas.has(metaPath)) return null
+    const parsed = readJson(metaPath)
+    if (parsed === null) {
+        errors.push({ path: metaPath, reason: 'unreadable subagent metadata' })
+    }
+    return parsed
+}
+
+/** Best-effort JSON object read: `null` when absent or unparsable. */
+function readJson(file: string): Record<string, unknown> | null {
+    try {
+        const parsed: unknown = JSON.parse(fs.readFileSync(file, 'utf8'))
+        return isRecord(parsed) ? parsed : null
+    } catch {
+        return null
+    }
+}
+
+/** The session-dir token for a file inside `<root>/<token>/…`, else `null`. */
+function projectFromDir(root: string, file: string): string | null {
+    const relative = path.relative(root, file)
+    const segments = relative.split(path.sep)
+    if (segments.length < 2) return null
+    const token = segments[0].replace(/^-+/, '').replace(/-+$/, '')
+    return token.length > 0 ? token : null
+}
+
+function headerId(header: Record<string, unknown> | null): string | null {
+    return stringOrNull(header?.id)
+}
+
+/**
+ * Fallback only, for a header-less file: `2026-09-14T16-08-45-036Z_<uuid>.jsonl`
+ * carries the id after the last underscore.
+ */
+function idFromFileStem(file: string): string {
+    const stem = path.basename(file, '.jsonl')
+    const underscore = stem.lastIndexOf('_')
+    return underscore === -1 ? stem : stem.slice(underscore + 1)
+}
+
+function hasSections(value: unknown): boolean {
+    return isRecord(value) && Object.keys(value).length > 0
+}
+
+function parseLine(slice: Buffer): Record<string, unknown> | null {
+    try {
+        const parsed: unknown = JSON.parse(slice.toString('utf8'))
+        return isRecord(parsed) ? parsed : null
+    } catch {
+        return null
+    }
+}
+
+function timestampOf(buf: Buffer, line: LineRef): string | null {
+    const head = buf.toString(
+        'utf8',
+        line.start,
+        Math.min(line.end, line.start + TIMESTAMP_HEAD)
+    )
+    const match = /"timestamp":"([^"]+)"/.exec(head)
+    if (match !== null) return match[1]
+    const parsed = parseLine(buf.subarray(line.start, line.end))
+    return typeof parsed?.timestamp === 'string' ? parsed.timestamp : null
+}
+
+function memoise(fn: (cwd: string) => string | null): (cwd: string) => string | null {
+    const cache = new Map<string, string | null>()
+    return cwd => {
+        if (cache.has(cwd)) return cache.get(cwd) ?? null
+        const value = fn(cwd)
+        cache.set(cwd, value)
+        return value
+    }
+}
+
+function reason(error: unknown): string {
+    return error instanceof Error ? error.message : String(error)
+}
+
+function stringOrNull(value: unknown): string | null {
+    return typeof value === 'string' && value.length > 0 ? value : null
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+    return typeof value === 'object' && value !== null && !Array.isArray(value)
+}

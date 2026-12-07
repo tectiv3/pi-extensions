@@ -1,0 +1,11 @@
+{
+	"agent": "worker",
+	"task": "Output only the word OK and nothing else.",
+	"model": "local/demo-model",
+	"thinkingLevel": "high",
+	"startedAt": "2026-01-02T04:00:00.000Z",
+	"parentSessionId": "01a0000a-0000-7000-8000-00000000a001",
+	"sessionHeaderId": "01a0000b-1111-7000-8000-00000000b0aa",
+	"status": "completed",
+	"exitCode": 0
+}

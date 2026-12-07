@@ -1,0 +1,6 @@
+{"type":"session","version":3,"id":"01a0000b-1111-7000-8000-00000000b0aa","timestamp":"2026-01-02T04:00:00.000Z","cwd":"/home/user/code/demo"}
+{"type":"model_change","id":"m3000001","parentId":null,"timestamp":"2026-01-02T04:00:00.500Z","provider":"local","modelId":"demo-model"}
+{"type":"thinking_level_change","id":"m3000002","parentId":"m3000001","timestamp":"2026-01-02T04:00:00.500Z","thinkingLevel":"high"}
+{"type":"message","id":"s3000003","parentId":"m3000002","timestamp":"2026-01-02T04:00:01.000Z","message":{"role":"system","content":"","sections":{"preamble":"You are a worker subagent."},"toolsAdded":[{"name":"bash","description":"Execute bash commands","parameters":{}}],"timestamp":1767326401000}}
+{"type":"message","id":"u3000004","parentId":"s3000003","timestamp":"2026-01-02T04:00:02.000Z","message":{"role":"user","content":[{"type":"text","text":"Output only the word OK and nothing else."}],"timestamp":1767326402000}}
+{"type":"message","id":"a3000005","parentId":"u3000004","timestamp":"2026-01-02T04:00:04.000Z","message":{"role":"assistant","content":[{"type":"text","text":"OK"}],"api":"openai-completions","provider":"local","model":"demo-model","usage":{"input":30,"output":2,"cacheRead":0,"cacheWrite":0,"totalTokens":32,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"stopReason":"stop","timestamp":1767326404000}}

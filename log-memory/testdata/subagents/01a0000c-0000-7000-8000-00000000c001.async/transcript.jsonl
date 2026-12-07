@@ -1,0 +1,4 @@
+{"type":"session","version":3,"id":"01a0000c-2222-7000-8000-00000000c0bb","timestamp":"2026-01-02T05:00:00.000Z","cwd":"/home/user/code/other"}
+{"type":"model_change","id":"m4000001","parentId":null,"timestamp":"2026-01-02T05:00:00.500Z","provider":"local","modelId":"demo-model"}
+{"type":"message","id":"u4000002","parentId":"m4000001","timestamp":"2026-01-02T05:00:02.000Z","message":{"role":"user","content":[{"type":"text","text":"List the widget CLI subcommands."}],"timestamp":1767330002000}}
+{"type":"message","id":"a4000003","parentId":"u4000002","timestamp":"2026-01-02T05:00:05.000Z","message":{"role":"assistant","content":[{"type":"text","text":"run, check, version."}],"api":"openai-completions","provider":"local","model":"demo-model","usage":{"input":34,"output":8,"cacheRead":0,"cacheWrite":0,"totalTokens":42,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"stopReason":"stop","timestamp":1767330005000}}

@@ -400,7 +400,17 @@ starts indexing them is visible.
   nothing. A root that lists cleanly and holds zero `.md` files is the legitimate "all pins deleted"
   case and does remove that root's rows. `like` patterns escape `_` and `%` in the root path;
   unescaped, `/home/ubuntu/my_proj` wildcard-bleeds onto `myXproj` (verified).
-- **No frontmatter** — the `memory` skill mandates plain markdown and serena shares these dirs.
+- **Frontmatter is read, never written** (rev 7 — measured, the live store contradicts the earlier wording).
+  The `memory` skill writes plain markdown, but serena's own notes do carry YAML frontmatter
+  (`/home/ubuntu/code/.serena/memories/kefir/system.md` opens with `access: gated`), and files stay
+  authoritative. A `---` block that opens on line 1 and closes on a later `---` line is metadata: it is
+  excluded from `body` and therefore from `pins_fts`, and `first_line` comes from the first non-empty
+  line after it. A `---` that does not open the file is a horizontal rule, and an unterminated block is
+  body — the scanner never drops a note to a stray delimiter. Before this fix the injected index read
+  `kefir/system — ---`, i.e. the one pin carrying an access marker showed nothing at all, and it was
+  latent for every future serena note rather than a one-off.
+  Consequences: `first_line` is a title in practice, a frontmatter-only note indexes an empty body
+  (row kept, matches nothing), and a `refs:` line inside frontmatter is metadata, not a ref.
   Refs are a trailing line inside the body:
 
   ```

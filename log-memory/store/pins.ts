@@ -116,7 +116,7 @@ export function resolvePinRoots(input: {
     return roots
 }
 
-/** §8.1: every `*.md` under both roots, recursively, body-only (no frontmatter). */
+/** §8.1: every `*.md` under both roots, recursively, body after any frontmatter. */
 export function scanPins(roots: PinRoot[]): PinScanResult {
     const pins: PinRecord[] = []
     let unreadable = 0
@@ -421,7 +421,7 @@ function readPin(root: PinRoot, file: string): PinRecord | null {
 
     const relative = path.relative(root.dir, file).split(path.sep).join('/')
     const key = relative.endsWith('.md') ? relative.slice(0, -'.md'.length) : relative
-    const { body, refs } = splitRefs(content)
+    const { body, refs } = splitRefs(stripFrontmatter(content))
 
     return {
         scope: root.scope,
@@ -433,6 +433,36 @@ function readPin(root: PinRoot, file: string): PinRecord | null {
         refs,
         mtime: Math.floor(stat.mtimeMs),
     }
+}
+
+/**
+ * §8.1 (rev 8): frontmatter is known to exist in the live store — serena writes
+ * `access: gated` and the user's own notes carry YAML — so a leading `---`
+ * block is metadata, not body. Left in, it makes `---` the pin title and indexes
+ * `access: gated` as content.
+ *
+ * Only a block that **opens on line 1 and closes** is frontmatter. A `---`
+ * further down is a horizontal rule, and an unterminated opener is treated as
+ * body: losing a whole note to a stray rule would be worse than keeping a
+ * delimiter in it. The text is trimmed to the content after the closing
+ * delimiter, so leading blank lines do not become the first line.
+ *
+ * The file itself is never rewritten; this is a read-side split.
+ */
+function stripFrontmatter(content: string): string {
+    const lines = content.replace(/\r\n/g, '\n').split('\n')
+    if (!isFrontmatterDelimiter(lines[0])) return content
+    const close = lines.findIndex((line, index) => index > 0 && isFrontmatterDelimiter(line))
+    if (close < 0) return content
+
+    const body = lines.slice(close + 1)
+    while (body.length > 0 && body[0].trim() === '') body.shift()
+    return body.join('\n')
+}
+
+/** A delimiter line is `---` alone, tolerating trailing whitespace and CRLF. */
+function isFrontmatterDelimiter(line: string | undefined): boolean {
+    return line !== undefined && /^---[ \t]*$/.test(line)
 }
 
 /**

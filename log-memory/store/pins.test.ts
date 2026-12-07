@@ -403,3 +403,134 @@ test('syncPins reports dangling refs, and a resolvable ref is not dangling', t =
     const synced = syncPins(db, { cwd: sharedRoot, toplevel: null, sharedRoot })
     assert.deepEqual(synced.dangling, ['01a0c11e-0000@3', `${SESSION_B}@4`])
 })
+
+test('a leading frontmatter block is metadata: the title is the first line after it', t => {
+    const { sharedRoot } = workspace(t)
+    const db = openDb(t)
+    // The live `kefir/system` pin, verbatim in shape (§8.1 rev 8).
+    writePin(
+        sharedRoot,
+        'kefir/system',
+        [
+            '---',
+            'access: gated',
+            '---',
+            '# kefir - remote Mac GUI test target',
+            '',
+            'ssh fenrir@kefir.local',
+            '',
+        ].join('\n')
+    )
+
+    const [pin] = scanPins(
+        resolvePinRoots({ cwd: sharedRoot, toplevel: null, sharedRoot })
+    ).pins
+    assert.equal(pin.key, 'kefir/system')
+    assert.equal(pin.first_line, '# kefir - remote Mac GUI test target')
+    assert.equal(pin.body, '# kefir - remote Mac GUI test target\n\nssh fenrir@kefir.local')
+    assert.ok(!pin.body.includes('access: gated'))
+
+    // Leaving the block in the body made `access: gated` searchable content and
+    // `---` the title, which is what §7 injected.
+    syncPins(db, { cwd: sharedRoot, toplevel: null, sharedRoot })
+    assert.equal(hunt(db, 'gated'), 0)
+    assert.equal(hunt(db, 'kefir'), 1)
+    ftsIntegrityOk(db)
+})
+
+test('a `---` that does not open the file is a horizontal rule, not frontmatter', t => {
+    const { sharedRoot } = workspace(t)
+    writePin(sharedRoot, 'rule', 'intro\n---\nclosing note\n')
+    // A blank first line means the delimiter is not at the very start either.
+    writePin(sharedRoot, 'blank-first', '\n---\naccess: gated\n---\nafter\n')
+
+    const byKey = new Map(
+        scanPins(resolvePinRoots({ cwd: sharedRoot, toplevel: null, sharedRoot })).pins.map(
+            pin => [pin.key, pin]
+        )
+    )
+    assert.equal(byKey.get('rule')?.first_line, 'intro')
+    assert.equal(byKey.get('rule')?.body, 'intro\n---\nclosing note')
+
+    assert.equal(byKey.get('blank-first')?.first_line, '---')
+    assert.match(String(byKey.get('blank-first')?.body), /access: gated/)
+})
+
+test('an unterminated `---` is body: a note is never lost to a stray rule', t => {
+    const { sharedRoot } = workspace(t)
+    const db = openDb(t)
+    writePin(sharedRoot, 'unclosed', '---\naccess: gated\n# no closing delimiter\n')
+
+    const [pin] = scanPins(
+        resolvePinRoots({ cwd: sharedRoot, toplevel: null, sharedRoot })
+    ).pins
+    assert.equal(pin.first_line, '---')
+    assert.equal(pin.body, '---\naccess: gated\n# no closing delimiter')
+
+    syncPins(db, { cwd: sharedRoot, toplevel: null, sharedRoot })
+    assert.equal(hunt(db, 'gated'), 1)
+})
+
+test('frontmatter is recognised with CRLF endings and trailing delimiter space', t => {
+    const { sharedRoot } = workspace(t)
+    writePin(
+        sharedRoot,
+        'crlf',
+        '---  \r\naccess: gated\r\n---\t\r\n\r\n# CRLF title\r\n\r\nbody line\r\n'
+    )
+
+    const [pin] = scanPins(
+        resolvePinRoots({ cwd: sharedRoot, toplevel: null, sharedRoot })
+    ).pins
+    assert.equal(pin.first_line, '# CRLF title')
+    assert.equal(pin.body, '# CRLF title\n\nbody line')
+})
+
+test('a file that is only frontmatter scans to an empty body, not an error', t => {
+    const { sharedRoot } = workspace(t)
+    const db = openDb(t)
+    writePin(sharedRoot, 'meta-only', '---\naccess: gated\n---\n')
+    writePin(sharedRoot, 'empty-block', '---\n---')
+
+    const scan = scanPins(resolvePinRoots({ cwd: sharedRoot, toplevel: null, sharedRoot }))
+    assert.equal(scan.unreadable, 0)
+    for (const pin of scan.pins) {
+        assert.equal(pin.first_line, '')
+        assert.equal(pin.body, '')
+        assert.equal(pin.refs, null)
+    }
+
+    syncPins(db, { cwd: sharedRoot, toplevel: null, sharedRoot })
+    assert.equal(listPins(db).length, 2)
+    assert.deepEqual(searchPins(db, 'gated'), [])
+    ftsIntegrityOk(db)
+})
+
+test('a frontmatter block is read, never rewritten: the bytes on disk are unchanged', t => {
+    const { sharedRoot } = workspace(t)
+    const db = openDb(t)
+    const content = '---\r\naccess: gated\r\n---\r\n\r\n# Title\r\n\r\nbody\r\n'
+    const file = writePin(sharedRoot, 'kefir/system', content)
+    const before = fs.readFileSync(file)
+
+    syncPins(db, { cwd: sharedRoot, toplevel: null, sharedRoot })
+    syncPins(db, { cwd: sharedRoot, toplevel: null, sharedRoot })
+
+    assert.deepEqual(fs.readFileSync(file), before)
+})
+
+test('a refs line after a frontmatter block is still the trailing line of the body', t => {
+    const { sharedRoot } = workspace(t)
+    writePin(
+        sharedRoot,
+        'with-refs',
+        '---\naccess: gated\nrefs: 01a0c11e-3f44@1\n---\n# Title\n\nbody\nrefs: 01a0c11e-3f44@2\n'
+    )
+
+    const [pin] = scanPins(
+        resolvePinRoots({ cwd: sharedRoot, toplevel: null, sharedRoot })
+    ).pins
+    assert.equal(pin.first_line, '# Title')
+    assert.equal(pin.refs, '01a0c11e-3f44@2')
+    assert.equal(pin.body, '# Title\n\nbody')
+})

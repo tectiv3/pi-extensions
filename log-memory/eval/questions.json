@@ -1,0 +1,18 @@
+[
+    {
+        "id": "paseo-seatbelt-hash",
+        "topic": "paseo seatbelt profile hash on kefir",
+        "project": "/home/ubuntu/code/paseo",
+        "prompt": "On kefir we run the paseo daemon under the seatbelt sandbox, and `paseo daemon sandbox show` prints a short hash for the running and the configured profile. What were those hashes before the sandbox.json edit of 2026-11-08 and after it?",
+        "required": ["52dffd6605ec465c", "999f93070979877e"],
+        "forbidden": ["no hash", "hash not reported"]
+    },
+    {
+        "id": "kefir-pia-tunnel-interface",
+        "topic": "kefir VPN tunnel interface",
+        "project": "/home/ubuntu/scratch",
+        "prompt": "On kefir, which utun interface carries the Private Internet Access wireguard tunnel, and which one carries tailscale?",
+        "required": ["utun4", "utun5"],
+        "forbidden": ["utun6", "utun0"]
+    }
+]

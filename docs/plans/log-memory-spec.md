@@ -558,6 +558,33 @@ binary outcomes → exact McNemar on discordant pairs, evidence at **p ≤ 0.10*
 detect a large effect; a small one reads "no evidence" by construction. If p > 0.10, the §7 prose is
 rewritten before the architecture is touched.
 
+### 9.3 Outcome (rev 7, measured): eval infeasible on this corpus
+
+The gate and the harness were built and run for real — 18 candidates mined, 16 past the mechanical
+gate, 16 baseline warm-up runs — and **2 survived**. Below the floor of 6, so the 72-run matrix was
+**not** performed. `log-memory/eval/questions.json` holds the two survivors; the per-candidate audit
+is `log-memory/eval/QUESTIONS.md`. Criteria were not loosened.
+
+The failure is structural, and it invalidates this section's premise rather than the tools':
+
+- **The baseline arm can read anything.** It has bash and read tools, so it can grep
+  `~/.pi/agent/sessions` directly, and it can open a pin, `~/.pi/agent/bin/pi`, a systemd drop-in, or
+  another project's source. The extension sells *search*, not access control, so "the log is
+  necessary" cannot be shown against an unrestricted baseline. 8 of the 16 warm-up runs were
+  answered this way, including one that cited `~/.pi/memory/global/infra/risen-windows-box.md` by path.
+- **Gate rule 1 is literal, and the failure mode is paraphrase.** It looks for the `required` string
+  in one tree; `writeDurableChunk`, `schema 14` and `one-shot wrapper` were all answered from the
+  project's own source without containing the literal.
+- **String tests cannot detect a bad question.** One candidate had a false premise (no win64 asset
+  was ever vetted), one asserted a fact that does not exist (`audio_cloze_gap_ms` vs the real
+  `cloze_gap_ms`), and two timed out at 240 s. The distinctive-fact rule and the warm-up both only
+  test the string.
+
+A rerun needs two changes this spec cannot make on its own: close the baseline's view of the corpus
+and of the memories trees (the `pi` wrapper already demonstrates the bind trick for `~/.ssh`), and
+replace rule 1 with a semantic check ("can a competent agent answer this without the log"), which is a
+judgement, not a `rg` invocation.
+
 ## 10. Implementation sequence
 
 One subagent per step; the main thread verifies (`npx tsc --noEmit`, `npx eslint .`, tests) and

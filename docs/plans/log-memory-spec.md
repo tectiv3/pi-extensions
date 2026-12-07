@@ -527,6 +527,22 @@ because default scope is cwd-derived — forgetting this makes 8 of 12 questions
 construction. `--session-dir /tmp/log-memory-eval` keeps eval sessions out of the corpus; corpus
 roots are pinned via env.
 
+**Amendment (rev 7, measured).** Three corrections to the paragraph above, all found while building
+the harness:
+- **`pi` on this box is a bwrap wrapper that mounts `--tmpfs /tmp`** (`~/.pi/agent/bin/pi`). Inside
+every spawned run `/tmp` is a fresh empty tmpfs, so `/tmp/log-memory-eval` isolation works by
+*discarding* the sessions, not by persisting them somewhere harmless — which is fine for corpus
+hygiene but means an index placed under `/tmp` would be rebuilt empty on each of the 72 runs and
+invisible to any outside pre-build. The **index** therefore lives at
+`~/.pi/agent/log-memory-eval/index.db` (separate from the live `log-memory/index.db`, inside the
+wrapper's rw-bind, overridable via `LOGMEM_EVAL_INDEX_PATH`).
+- **Pinning the corpus roots is not enough — `LOGMEM_INDEX_PATH` is mandatory.** Without it the
+treatment arm would rebuild the *live* index from the fixture corpus, which deletes every row whose
+session is not in the fixture. That is the §5.4/§8.1 "a scan of one thing is not a scan of nothing"
+failure arriving through a different door.
+- Both arms get identical env and identical argv except the `-e <path>` pair; the prompt is one argv
+element after `--`, never a shell string.
+
 **Preconditions**: index pre-built against a **fixture corpus**; `/log stats` asserts fixture counts;
 one empty-prompt run per arm to measure fixed prompt overhead, reported separately.
 

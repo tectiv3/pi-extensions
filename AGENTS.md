@@ -11,18 +11,24 @@ pi coding-agent extensions (TypeScript, run inside the pi process):
 | `notify/` | Desktop notifications — emits OSC 777/OSC 9 when the agent settles, errors, or waits on a prompt. See `notify/README.md`. |
 | `simplify/` | `/simplify` command — reviews changed code (unpushed + uncommitted by default) within changed line ranges. |
 | `smart-fold/` | Transcript compaction — folds thinking, hides collapsed `bash` output, keeps `read`/`write` previews, adds `+N -M` stats to write/edit rows. Vendored from `@clapecho233/pi-smart-fold` (MIT), config persistence stripped, collapsed-row behaviour retuned. |
-| `agent-memory/` | Agent memory — git-backed markdown notes, SQLite FTS5 + vector index, injected key index, consent gate. Needs `./build.sh`. See `agent-memory/README.md`. |
+| `log-memory/` | Memory by searching the session log — `log_list`, `log_search`, `log_read`, `log_query` over an FTS5 index of every content block pi ever wrote; pins are plain markdown with a injected key index in the system prompt. Spec: `docs/plans/log-memory-spec.md`. See `log-memory/README.md`. |
 
 All are symlinked into the consuming pi setup (`~/.pi/agent/extensions/<name>`); there is no
-build step for the TypeScript — pi loads the `.ts` files directly. Two exceptions apply to
-`agent-memory/`: it ships one native helper (`bin/nle-embed`, built by its own `./build.sh`), and it is
-the only extension with a runtime dependency (`sqlite-vec`, declared in the root `package.json`).
+build step for the TypeScript — pi loads the `.ts` files directly, and no extension here declares a
+runtime dependency or ships a native helper. `log-memory/` is the only one that keeps state outside
+the repo: a disposable SQLite index at `~/.pi/agent/log-memory/index.db`, rebuilt on demand from the
+session log.
 
 ## Host source
 
 The pi source checkout is at `~/code/pi-mono` (same packages as the installed host:
 `packages/coding-agent` is `@earendil-works/pi-coding-agent`). Read host APIs, types, docs and
 examples there instead of digging through `node_modules`, the pnpm store, or the bundled dist.
+
+**It is not on every box.** This Ubuntu machine has none; the only host source is the installed
+package under the pnpm global dir:
+`~/.local/share/pnpm/global/v11/*/node_modules/.pnpm/@earendil-works+pi-coding-agent@*/node_modules/@earendil-works/pi-coding-agent`
+— `dist/` carries the `.d.ts` files, plus `docs/` and `examples/`.
 
 | What | Path |
 |---|---|
@@ -44,8 +50,8 @@ Runtime dependencies (`@earendil-works/pi-coding-agent`, `@earendil-works/pi-tui
 pi installation, not by this repo. `types.d.ts` at the repo root declares stubs for them so the
 tree type-checks standalone — the stubs are deliberately looser than the real package types, so
 use them for this repo's own consistency only, never as documentation of the host API. Only
-`node` types plus the dev toolchain (eslint, typescript, prettier) are installed here, with one
-exception: `agent-memory/` declares `sqlite-vec` as a real runtime dependency.
+`node` types plus the dev toolchain (eslint, typescript, prettier) are installed here; nothing
+declares a runtime dependency.
 
 ## Checks
 

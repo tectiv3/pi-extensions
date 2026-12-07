@@ -720,3 +720,105 @@ test('blocks_fts renders a snippet after a per-file re-index', t => {
     )
     assertFtsConsistent(db)
 })
+
+test('a corpus root that is absent is not an empty one: nothing is deleted', t => {
+    const ws = workspace(t)
+    const file = path.join(ws.project, 'session.jsonl')
+    write(file, [header(), userText('survives an unmounted root')])
+    const db = openDb(t)
+    syncCorpus(db, ws.options)
+    assert.equal(countRows(db, 'sessions'), 1)
+
+    // The volume is gone: the scan reports no error and no files, and every row
+    // under the root looks deleted (§5.4, the same invariant as §8.1's).
+    const sessionsRoot = path.dirname(ws.project)
+    const parked = `${sessionsRoot}-unmounted`
+    fs.renameSync(sessionsRoot, parked)
+    try {
+        const result = syncCorpus(db, ws.options)
+        assert.deepEqual(result.errors, [])
+        assert.equal(result.removed, 0, 'a vanished root was treated as an empty one')
+        assert.equal(result.files.filter(item => item.status === 'removed').length, 0)
+        assert.equal(countRows(db, 'sessions'), 1)
+        assert.equal(countRows(db, 'blocks'), 1)
+    } finally {
+        fs.renameSync(parked, sessionsRoot)
+    }
+
+    // Back again: a stat-only pass, not a re-index of the whole corpus.
+    const back = syncCorpus(db, ws.options)
+    assert.equal(back.files.filter(item => item.status === 'reindexed').length, 0)
+    assert.equal(back.removed, 0)
+    assert.equal(countRows(db, 'sessions'), 1)
+})
+
+test('a re-index that collides with a fresher session keeps that session instead of deleting it', t => {
+    const victimId = '01a0000d-0000-7000-8000-00000000d0f1'
+    const moverId = '01a0000d-0000-7000-8000-00000000d0f2'
+    const ws = workspace(t)
+    const mover = path.join(ws.project, 'a.jsonl')
+    const victim = path.join(ws.project, 'b.jsonl')
+    write(mover, [header(moverId), userText('the first generation of a.jsonl')])
+    const longAgo = new Date(Date.now() - 1_200_000)
+    fs.utimesSync(mover, longAgo, longAgo)
+    write(victim, [header(victimId), userText('the session that must survive')])
+
+    const db = openDb(t)
+    syncCorpus(db, ws.options)
+    assert.equal(countRows(db, 'sessions'), 2)
+    const record = recordFor(ws.options, mover)
+
+    // a.jsonl is rewritten in place with the victim's header id and an mtime older
+    // than the victim's own row: the re-index must lose the id, not take the
+    // victim's `sessions` row and blocks with `delete ... where path = ? or id = ?`.
+    const midAgo = new Date(Date.now() - 600_000)
+    write(mover, [header(victimId), userText('an older copy of the victim id')])
+    fs.utimesSync(mover, midAgo, midAgo)
+
+    const result = reindexFile(db, { ...record, id: victimId })
+    assert.equal(result.status, 'skipped')
+    assert.deepEqual(result.conflict, { id: victimId, kept: victim, dropped: mover })
+    assert.match(String(result.reason), /duplicate session id/)
+    // The victim's row *and* its blocks are untouched.
+    assert.equal(countRows(db, 'sessions'), 1)
+    assert.equal(scalar(db, 'select path as v from sessions where id = ?', victimId), victim)
+    assert.match(String(rowsOf(db, victimId)[0]?.['text']), /must survive/)
+    // The stale row for a.jsonl is gone, so the next pass is stable.
+    assert.equal(scalar(db, 'select count(*) as v from sessions where id = ?', moverId), 0)
+    assert.equal(reindexFile(db, { ...record, id: victimId }).status, 'skipped')
+    assert.equal(countRows(db, 'sessions'), 1)
+    assertFtsConsistent(db)
+})
+
+test('a re-index that wins a duplicate id reports the conflict instead of silently replacing a session', t => {
+    const victimId = '01a0000d-0000-7000-8000-00000000d0f3'
+    const moverId = '01a0000d-0000-7000-8000-00000000d0f4'
+    const ws = workspace(t)
+    const mover = path.join(ws.project, 'a.jsonl')
+    const victim = path.join(ws.project, 'b.jsonl')
+    write(mover, [header(moverId), userText('the first generation of a.jsonl')])
+    const longAgo = new Date(Date.now() - 1_200_000)
+    fs.utimesSync(mover, longAgo, longAgo)
+    write(victim, [header(victimId), userText('the older copy')])
+    fs.utimesSync(victim, longAgo, longAgo)
+
+    const db = openDb(t)
+    syncCorpus(db, ws.options)
+    assert.equal(countRows(db, 'sessions'), 2)
+    const record = recordFor(ws.options, mover)
+
+    // Fresher than the row it collides with: §5.4 keeps the fresher file, and that
+    // decision is now *reported* on the re-index path instead of being silent.
+    write(mover, [header(victimId), userText('the fresher copy of the victim id')])
+    const soon = new Date(Date.now() + 60_000)
+    fs.utimesSync(mover, soon, soon)
+
+    const result = reindexFile(db, { ...record, id: victimId })
+    assert.equal(result.status, 'reindexed')
+    assert.deepEqual(result.conflict, { id: victimId, kept: mover, dropped: victim })
+
+    assert.equal(countRows(db, 'sessions'), 1)
+    assert.equal(scalar(db, 'select path as v from sessions where id = ?', victimId), mover)
+    assert.match(String(rowsOf(db, victimId)[0]?.['text']), /the fresher copy/)
+    assertFtsConsistent(db)
+})

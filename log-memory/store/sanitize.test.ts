@@ -301,4 +301,35 @@ describe('renderLogQueryRows', () => {
         assert.equal(text, 'n')
         assert.deepEqual(notes, ['2 more rows not shown'])
     })
+
+    test('stops the row loop at the total budget and reports the rows it did not render', () => {
+        // 200 rows x 3 cells x 2 000 chars is the per-row caps multiplied out; the
+        // budget is what keeps one call from being ~1.2 MB of tool result.
+        const rows = Array.from({ length: 40 }, (_, i) => ({
+            a: 'x'.repeat(1000),
+            i: String(i),
+        }))
+        const { text, notes } = renderLogQueryRows(rows, { maxTotalChars: 6000 })
+
+        const rendered = text.split('\n').slice(1)
+        assert.ok(rendered.length > 0, 'the budget must not hide every row')
+        assert.ok(text.length <= 6000 + 1100, `budget exceeded: ${text.length} chars`)
+        assert.equal(rendered.length, 5)
+        assert.deepEqual(notes, ['35 more rows not shown (output capped at 6000 chars)'])
+    })
+
+    test('a single row wider than the budget is still rendered, so a result is never empty', () => {
+        const { text, notes } = renderLogQueryRows([{ a: 'x'.repeat(300) }], {
+            maxTotalChars: 50,
+        })
+        assert.equal(text, `a\n${'x'.repeat(300)}`)
+        assert.deepEqual(notes, [])
+    })
+
+    test('the default budget is 40 000 chars and the row cap still wins when it comes first', () => {
+        const rows = Array.from({ length: 200 }, () => ({ a: 'x'.repeat(1990) }))
+        const { text, notes } = renderLogQueryRows(rows)
+        assert.ok(text.length <= 41_000, `default budget exceeded: ${text.length} chars`)
+        assert.match(String(notes[0]), /more rows not shown \(output capped at 40000 chars\)/)
+    })
 })

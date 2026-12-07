@@ -108,6 +108,8 @@ export interface EnsureIndexOptions {
     workerFactory?: WorkerFactory
     workerPath?: string
     busyTimeoutMs?: number
+    /** Test seam: the §5.2 wall-clock bound on a worker build. */
+    watchdogMs?: number
 }
 
 export interface Store {
@@ -125,30 +127,42 @@ interface Run {
 }
 
 let store: Store | undefined
+/** When the last open failed, so a later call retries instead of giving up forever (§5.0). */
+let openFailedAt: number | undefined
+/**
+ * A whole-index rebuild that settled in this process. §5.2's cold trigger is
+ * "`sessions` is empty", which stays true forever on a corpus that indexes zero
+ * sessions — without this, every tool call would rebuild.
+ */
+let rebuiltHere = false
 let running: Run | undefined
 let queued: Promise<IndexStatus> | undefined
 let progress: BuildProgress | undefined
 let last: IndexStatus | undefined
 
+/** §5.0: how long a failed open is remembered before the next attempt. */
+export const OPEN_RETRY_MS = 1000
+
 /**
  * §5.0: the process's one handle. Opens (creating the schema if absent) on
  * first use, and reopens when the path changed or the file disappeared.
+ *
+ * A failed open is **not** permanent: the failure is remembered for
+ * `OPEN_RETRY_MS` and retried after that, because one transient `SQLITE_BUSY`
+ * while another process changed the journal mode must not disable the extension
+ * for the life of the process.
  */
 export function openStore(): Store {
     const target = defaultIndexPath()
-    if (store !== undefined) {
-        if (store.path === target) {
-            if (store.db === undefined || fs.existsSync(target)) return store
+    if (store !== undefined && store.path === target) {
+        if (store.db !== undefined && fs.existsSync(target)) return store
+        if (store.db === undefined) {
+            if (openFailedAt !== undefined && Date.now() - openFailedAt < OPEN_RETRY_MS) {
+                return store
+            }
         }
-        closeStore()
     }
-    try {
-        fs.mkdirSync(storeDir(), { recursive: true })
-        store = { path: target, db: openIndex(target) }
-    } catch (error) {
-        store = { path: target, error: reason(error) }
-    }
-    return store
+    return reopen(target)
 }
 
 /** The owned handle, or `undefined` when the store could not be opened. */
@@ -164,11 +178,26 @@ export function indexDbPath(): string {
 export function closeStore(): void {
     const current = store
     store = undefined
+    openFailedAt = undefined
+    rebuiltHere = false
     last = undefined
     progress = undefined
     try {
         current?.db?.close()
     } catch {}
+}
+
+/** Opens (or reopens) the handle for `target`, recording a failure instead of throwing. */
+function reopen(target: string): Store {
+    closeStore()
+    try {
+        fs.mkdirSync(storeDir(), { recursive: true })
+        store = { path: target, db: openIndex(target) }
+    } catch (error) {
+        store = { path: target, error: reason(error) }
+        openFailedAt = Date.now()
+    }
+    return store
 }
 
 /**
@@ -268,7 +297,7 @@ function makePlan(options: EnsureIndexOptions): Plan {
             }
             return { kind: 'rebuild', db: opened.db }
         }
-        const cold = countSessions(opened.db) === 0
+        const cold = !rebuiltHere && countSessions(opened.db) === 0
         return { kind: options.reindex === true || cold ? 'rebuild' : 'warm', db: opened.db }
     } catch (error) {
         return { kind: 'warm', error: reason(error) }
@@ -293,6 +322,11 @@ async function execute(
             plan.kind === 'warm'
                 ? warmPass(plan.db, started)
                 : await build(plan.db, started, options)
+        // Only a settled rebuild satisfies §5.2's cold trigger; a failed one must
+        // still be retried by the next call.
+        if (plan.kind === 'rebuild' && status.state === 'ready' && status.rebuilt) {
+            rebuiltHere = true
+        }
         last = status
         return status
     } catch (error) {
@@ -348,6 +382,7 @@ async function build(
             job: buildJob(options),
             workerPath: options.workerPath,
             workerFactory: options.workerFactory,
+            timeoutMs: options.watchdogMs,
             onProgress: next => {
                 progress = next
             },

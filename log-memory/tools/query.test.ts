@@ -9,6 +9,7 @@ import * as path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import test from 'node:test'
 
+import { BUSY_MESSAGE } from '../store/db.ts'
 import { logQuery } from './query.ts'
 import { count, scratchIndex, seedBlock, seedSession, testDeps } from './testkit.ts'
 
@@ -139,6 +140,53 @@ test('200 rows and 2000 characters per cell are the caps, with notes', async t =
     assert.equal(value.length, 2001)
     assert.ok(value.endsWith('…'))
     assert.match(cell.text, /1 cell truncated at 2000 chars/)
+})
+
+test('a result is capped in total, not just per cell, and says so', async t => {
+    const scratch = scratchIndex(t)
+    seedSession(scratch.db, { id: 'wide', cwd: '/repo' })
+    // 20 rows x 2 001 rendered chars of one cell: the per-cell cap is satisfied and
+    // the result is still 40 000 chars, which is the budget that has to stop it.
+    for (let i = 0; i < 20; i++)
+        seedBlock(scratch.db, { session: 'wide', seq: i, text: 'x'.repeat(3000) })
+
+    const result = await logQuery(testDeps({ db: scratch.db, dbPath: scratch.indexPath }), {
+        sql: 'select text from blocks order by seq',
+    })
+    assert.equal(result.isError, undefined, result.text)
+    assert.ok(result.text.length <= 41_000, `total output was ${result.text.length} chars`)
+    assert.match(result.text, /more rows not shown \(output capped at 40000 chars\)/)
+    // The per-cell truncation is still reported alongside it.
+    assert.match(result.text, /cells truncated at 2000 chars/)
+})
+
+test('the read-only handle takes the injected busy_timeout', async t => {
+    const scratch = scratchIndex(t)
+    seedSession(scratch.db, { id: 'one', cwd: '/repo' })
+    // Rollback-journal mode: an EXCLUSIVE lock then blocks readers, which is how the
+    // lock wait becomes observable. WAL readers would just read the snapshot.
+    scratch.db.exec('pragma journal_mode = delete')
+
+    const blocker = new DatabaseSync(scratch.indexPath)
+    blocker.exec('begin exclusive')
+    const started = Date.now()
+    let result
+    try {
+        result = await logQuery(
+            { ...testDeps({ db: scratch.db, dbPath: scratch.indexPath }), busyTimeoutMs: 50 },
+            { sql: 'select count(*) as n from sessions' }
+        )
+    } finally {
+        blocker.exec('rollback')
+        blocker.close()
+    }
+    const elapsed = Date.now() - started
+
+    // §5.7: BUSY after busy_timeout is the retry message, not a raw SQLite error.
+    assert.equal(result.isError, true, result.text)
+    assert.equal(result.text, BUSY_MESSAGE)
+    // The hardcoded 5000 ms would have held this call for five seconds.
+    assert.ok(elapsed < 2000, `the injected busy_timeout was ignored (${elapsed} ms)`)
 })
 
 test('a SQL error is an error string, not a throw', async t => {

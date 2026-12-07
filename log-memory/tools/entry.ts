@@ -44,6 +44,8 @@ export interface LogDeps {
     ensure(): Promise<IndexStatus>
     cwd: string
     sharedRoot: string
+    /** §5.7 lock wait for the tools' own connections; the production default applies when absent. */
+    busyTimeoutMs?: number
     /** `gitToplevel` is a subprocess; the pi wiring memoises it (see below). */
     toplevel(cwd: string): string | null
     sessionsRoot(): string

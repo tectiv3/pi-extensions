@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict'
-import type { DatabaseSync } from 'node:sqlite'
+import { DatabaseSync } from 'node:sqlite'
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import test, { type TestContext } from 'node:test'
+import { Worker } from 'node:worker_threads'
 
 import {
     createSchema,
@@ -113,6 +114,62 @@ test('a second open against a held write lock returns immediately', t => {
     // `busy_timeout` and then threw `SQLITE_BUSY` (measured 5012 ms).
     assert.ok(elapsed < 1000, `the second open blocked for ${elapsed} ms`)
 })
+
+test('a non-WAL database under a held lock waits out busy_timeout instead of failing at once', async t => {
+    const dir = tempDir(t)
+    const file = path.join(dir, 'index.db')
+    // A rollback-journal database, as a fresh or externally created index.db is.
+    const seed = new DatabaseSync(file)
+    seed.exec('pragma journal_mode = delete')
+    seed.exec('create table if not exists marker (a text)')
+    seed.close()
+
+    // `pragma journal_mode = WAL` is a **write** here, so it needs the write lock
+    // that `openIndex` must be willing to wait on (§5.0). The holder releases from
+    // its own thread on a timer, because a blocked busy handler blocks this one.
+    const holdMs = 300
+    const holder = new Worker(WORKER_LOCK_HOLDER, {
+        eval: true,
+        workerData: { file, holdMs },
+    })
+    t.after(() => void holder.terminate())
+    await new Promise<void>(resolve =>
+        holder.on('message', (message: unknown) => {
+            if (message === 'locked') resolve()
+        })
+    )
+
+    const started = Date.now()
+    const opened = openIndex(file)
+    const elapsed = Date.now() - started
+    t.after(() => {
+        try {
+            opened.close()
+        } catch {}
+    })
+
+    assert.equal(opened.prepare('pragma journal_mode').get()?.['journal_mode'], 'wal')
+    // Before the pragmas were reordered this threw `database is locked` at 0 ms.
+    assert.ok(elapsed >= holdMs - 100, `the open did not wait for the lock (${elapsed} ms)`)
+    await new Promise<void>(resolve => holder.on('exit', () => resolve()))
+    // And the handle is genuinely usable afterwards.
+    assert.equal(opened.prepare('select count(*) as n from marker').get()?.['n'], 0)
+})
+
+/** Holds an EXCLUSIVE lock on a rollback-journal database, then releases it. */
+const WORKER_LOCK_HOLDER = `
+const { parentPort, workerData } = require('node:worker_threads')
+const { DatabaseSync } = require('node:sqlite')
+const db = new DatabaseSync(workerData.file)
+db.exec('pragma busy_timeout = 0')
+db.exec('begin exclusive')
+db.exec("insert into marker values ('held')")
+parentPort.postMessage('locked')
+setTimeout(() => {
+    try { db.exec('rollback') } catch {}
+    db.close()
+}, workerData.holdMs)
+`
 
 test('a schema version mismatch resets the derived tables instead of migrating them', t => {
     const dir = tempDir(t)

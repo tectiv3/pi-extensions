@@ -4,6 +4,7 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
 import test, { type TestContext } from 'node:test'
+import { Worker } from 'node:worker_threads'
 
 import { openIndex } from './schema.ts'
 import {
@@ -209,5 +210,43 @@ test('a build that fails mid-transaction leaves the previous index in place', as
 
     await assert.rejects(runBuildInWorker({ job: s.job, workerPath: WORKER }), /boom/)
     // Rolled back to the committed snapshot, not left half-empty.
+    assert.deepEqual(rowsAt(s.indexPath), { sessions: 4, blocks: 21 })
+})
+
+test('the watchdog terminates a worker that never reports and rejects with a plain error', async t => {
+    const s = scratch(t)
+    // Starts, reports nothing and never exits: no `done`, no `error`, no `exit`.
+    const stuck = () => new Worker('setInterval(() => {}, 1000)', { eval: true })
+    const started = Date.now()
+    let captured: Worker | undefined
+
+    await assert.rejects(
+        runBuildInWorker({
+            job: s.job,
+            workerPath: WORKER,
+            timeoutMs: 200,
+            workerFactory: () => {
+                captured = stuck()
+                return captured
+            },
+        }),
+        (error: unknown) => {
+            assert.ok(error instanceof Error)
+            // A `WorkerUnavailableError` here would send db.ts to the synchronous
+            // rebuild on the main thread, i.e. the hang this watchdog exists to stop.
+            assert.ok(!(error instanceof WorkerUnavailableError))
+            assert.match(error.message, /timed out after 200 ms/)
+            return true
+        }
+    )
+    assert.ok(Date.now() - started < 5000, 'the watchdog did not fire')
+    // Terminated, not merely abandoned: a live worker keeps the process alive.
+    await new Promise(resolve => setTimeout(resolve, 50))
+    assert.equal(captured?.threadId, -1)
+
+    // Nothing was written, so the next build is the same idempotent rebuild.
+    assert.ok(!fs.existsSync(s.indexPath) || rowsAt(s.indexPath).blocks === 0)
+    const result = await runBuildInWorker({ job: s.job, workerPath: WORKER })
+    assert.equal(result.blocks, 21)
     assert.deepEqual(rowsAt(s.indexPath), { sessions: 4, blocks: 21 })
 })

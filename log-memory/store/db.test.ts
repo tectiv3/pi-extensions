@@ -9,6 +9,7 @@ import { Worker } from 'node:worker_threads'
 
 import {
     BUSY_MESSAGE,
+    OPEN_RETRY_MS,
     closeStore,
     ensureIndex,
     getDb,
@@ -491,4 +492,89 @@ test('a non-waiting call answers warming and the run still settles', async t => 
     assert.equal(settled.state, 'ready')
     assert.equal(settled.rebuilt, true)
     assert.equal(indexStatus().state, 'ready')
+})
+
+test('a failed open is retried on a later call instead of disabling the store', async t => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'logmem-db-retry-'))
+    const blocked = path.join(dir, 'blocked')
+    fs.writeFileSync(blocked, 'not a directory')
+    const saved = process.env.LOGMEM_INDEX_PATH
+    process.env.LOGMEM_INDEX_PATH = path.join(blocked, 'index.db')
+    closeStore()
+    t.after(() => {
+        closeStore()
+        if (saved === undefined) delete process.env.LOGMEM_INDEX_PATH
+        else process.env.LOGMEM_INDEX_PATH = saved
+        fs.rmSync(dir, { recursive: true, force: true })
+    })
+
+    const first = openStore()
+    assert.equal(first.db, undefined)
+    assert.ok(first.error !== undefined)
+    // Inside the retry window the same failure is remembered, not re-attempted.
+    assert.equal(openStore().db, undefined)
+
+    // The condition was transient: the path is usable again.
+    fs.rmSync(blocked)
+    fs.mkdirSync(blocked, { recursive: true })
+    await new Promise(resolve => setTimeout(resolve, OPEN_RETRY_MS + 50))
+
+    const later = openStore()
+    assert.ok(later.db !== undefined, `a failed open was never retried (${later.error})`)
+    assert.equal(later.error, undefined)
+    assert.ok(later.db?.prepare('select count(*) as n from sessions'))
+})
+
+test('a worker build that never settles fails within the watchdog and the next call succeeds', async t => {
+    scratch(t)
+    // A worker that starts, reports nothing and never exits: no `done`, no `error`,
+    // no `exit`. Without a watchdog this is a log_* call that never returns.
+    const stuck: WorkerFactory = () =>
+        new Worker('setInterval(() => {}, 1000)', { eval: true })
+
+    const started = Date.now()
+    const status = await ensureIndex({
+        workerPath: WORKER,
+        workerFactory: stuck,
+        watchdogMs: 150,
+    })
+    const elapsed = Date.now() - started
+
+    // §5.6: an error string, not a throw, and **not** the synchronous fallback —
+    // a `build: 'sync'` here would have blocked the main thread for the whole build.
+    assert.equal(status.state, 'failed')
+    assert.equal(status.build, 'none')
+    assert.ok(status.error !== undefined)
+    assert.match(status.error, /timed out after 150 ms/)
+    assert.ok(elapsed < 5000, `the watchdog did not fire (${elapsed} ms)`)
+    // Nothing is left claiming the index is warming.
+    assert.equal(indexStatus().state, 'failed')
+
+    // The single-flight slot was released, so a later call can still build.
+    const later = await ensureIndex({ workerPath: WORKER })
+    assert.equal(later.state, 'ready')
+    assert.equal(later.rebuilt, true)
+    assert.equal(later.rebuild?.blocks, 21)
+})
+
+test('an empty corpus rebuilds once, not on every call', async t => {
+    const scratchDir = scratch(t)
+    // A corpus that indexes zero sessions: the §5.2 cold trigger (`sessions` is
+    // empty) would stay true forever.
+    fs.rmSync(scratchDir.sessions, { recursive: true, force: true })
+    fs.rmSync(scratchDir.subagents, { recursive: true, force: true })
+    fs.mkdirSync(scratchDir.sessions, { recursive: true })
+    fs.mkdirSync(scratchDir.subagents, { recursive: true })
+
+    const first = await ensureIndex({ workerPath: WORKER })
+    assert.equal(first.rebuilt, true)
+    assert.equal(first.rebuild?.sessions, 0)
+
+    for (const pass of [2, 3]) {
+        const status = await ensureIndex({ workerPath: WORKER })
+        assert.equal(status.rebuilt, false, `call ${pass} rebuilt an empty corpus again`)
+        assert.equal(status.build, 'none')
+        assert.ok(status.warm, `call ${pass} did not run a warm pass`)
+        assert.equal(status.warm?.files, 0)
+    }
 })

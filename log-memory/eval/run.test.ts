@@ -1,15 +1,17 @@
 import assert from 'node:assert/strict'
+import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import test from 'node:test'
 
-import type { EvalQuestion } from './gate.ts'
 import {
     type Arm,
+    type RunQuestion,
     type SampleResult,
     buildArmCommand,
     formatResultsTable,
     judgeAnswer,
+    loadQuestions,
     mcnemarExact,
     runEval,
     scoreRun,
@@ -18,13 +20,16 @@ import {
 const PROJECT = '/tmp/log-memory-eval-project'
 const EXTENSION = '/repo/log-memory'
 
-function question(overrides: Partial<EvalQuestion> = {}): EvalQuestion {
+function question(overrides: Partial<RunQuestion> = {}): RunQuestion {
     return {
         id: 'q01',
         topic: 'test topic',
         project: PROJECT,
         prompt: 'which ceiling?',
         required: ['240W'],
+        // §9.2: a question is only gradable once the gate and the baseline-fails warm-up
+        // accepted it. Every fixture question here stands for one that did.
+        gated: true,
         ...overrides,
     }
 }
@@ -59,7 +64,7 @@ function graded(id: string, baseline: boolean[], treatment: boolean[]): SampleRe
     return [...votes(id, 'baseline', baseline), ...votes(id, 'treatment', treatment)]
 }
 
-function ids(count: number): EvalQuestion[] {
+function ids(count: number): RunQuestion[] {
     return Array.from({ length: count }, (_, index) => question({ id: `q${index + 1}` }))
 }
 
@@ -416,4 +421,67 @@ test('--dry-run prints 72 lines for a full 12-question matrix', async () => {
         await runEval({ questions: ids(12), extensionPath: EXTENSION, dryRun: true })
     })
     assert.equal(lines.length, 72)
+})
+
+test('an ungated question set is eval-infeasible, not no-evidence', () => {
+    // Twelve questions the baseline already answers: they never passed the
+    // baseline-fails warm-up, so the §9.2 floor is not met and the run is not
+    // performed. Counting "questions run" would report p = 1 and "no evidence".
+    const questions = Array.from({ length: 12 }, (_, index) =>
+        question({ id: `q${index + 1}`, gated: false })
+    )
+    const report = scoreRun(
+        questions.flatMap(q => graded(q.id, [true, true, true], [true, true, true])),
+        questions
+    )
+
+    assert.equal(report.usableQuestions, 0)
+    assert.equal(report.p, null)
+    assert.equal(report.verdict, 'eval-infeasible')
+    // Visible in the table rather than silently absent.
+    assert.match(formatResultsTable(report), /ungated/)
+})
+
+test('a gated set that the baseline also answers stays no-evidence', () => {
+    // Gated means the gate and the warm-up accepted it; the later samples are a
+    // fresh draw and may still be answered by both arms. That is a real
+    // measurement with no discordant pairs, not a broken question set.
+    const questions = ids(12)
+    const report = scoreRun(
+        questions.flatMap(q => graded(q.id, [true, true, true], [true, true, true])),
+        questions
+    )
+
+    assert.equal(report.usableQuestions, 12)
+    assert.equal(report.p, 1)
+    assert.equal(report.verdict, 'no-evidence')
+})
+
+test('loadQuestions requires the gate verdict on every question', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'logmem-eval-questions-'))
+    const file = path.join(dir, 'questions.json')
+    try {
+        const written = (questions: unknown[]) =>
+            fs.writeFileSync(file, `${JSON.stringify({ questions })}\n`)
+        const base = {
+            id: 'q01',
+            project: PROJECT,
+            prompt: 'which ceiling?',
+            required: ['240W'],
+        }
+
+        written([{ ...base, gated: true }])
+        assert.deepEqual(
+            loadQuestions(file).map(q => [q.id, q.gated]),
+            [['q01', true]]
+        )
+
+        written([{ ...base, gated: false }])
+        assert.equal(loadQuestions(file)[0].gated, false)
+
+        written([base])
+        assert.throws(() => loadQuestions(file), /gated must be a boolean/)
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true })
+    }
 })

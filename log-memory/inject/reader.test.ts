@@ -11,6 +11,7 @@ import * as path from 'node:path'
 import test, { type TestContext } from 'node:test'
 
 import { count, scratchIndex, tempDir, testDeps } from '../tools/testkit.ts'
+import { openIndex } from '../store/schema.ts'
 import { pinIndexReader, readPinsWith } from './reader.ts'
 
 interface Tree {
@@ -189,4 +190,85 @@ test('the reader is shaped for the injection: identical bytes on every call', t 
     )
 
     assert.deepEqual(read('/ignored', 'defer').source, read('/ignored', 'wait').source)
+})
+
+test('a deferred sync that lost the lock re-attempts after the turn instead of giving up', async t => {
+    const tree = pinTree(t)
+    writePin(tree.projectMemories, 'notes/alpha', '# Alpha\nbody')
+    writePin(tree.globalMemories, 'reference/pi5', '# pi5\nbody')
+    const scratch = scratchIndex(t)
+    const deps = testDeps({
+        db: scratch.db,
+        cwd: tree.project,
+        sharedRoot: tree.sharedRoot,
+        toplevel: tree.project,
+    })
+
+    // A rebuild holds the write lock for the whole build, which is the normal case
+    // on the first session after one (§5.2): the defer attempt must lose instantly.
+    const blocker = openIndex(scratch.indexPath)
+    blocker.exec('begin immediate')
+    const started = Date.now()
+    let read
+    try {
+        const retries: number[] = []
+        read = readPinsWith(deps, 'defer', {
+            retryDelaysMs: [400],
+            onRetry: attempt => retries.push(attempt),
+        })
+        // The block always comes from the files, so the skip is invisible there.
+        assert.equal(read.sync, null)
+        assert.deepEqual(read.source.project, [{ key: 'notes/alpha', firstLine: '# Alpha' }])
+        assert.equal(count(scratch.db, 'select count(*) as n from pins'), 0)
+        assert.deepEqual(retries, [1], 'the skipped sync was not re-deferred')
+    } finally {
+        blocker.exec('rollback')
+        blocker.close()
+    }
+    // Not one millisecond of the 400 ms retry delay, and nothing of the lock, was
+    // waited for on the turn itself.
+    assert.ok(Date.now() - started < 350, `the turn stalled for ${Date.now() - started} ms`)
+
+    await new Promise(resolve => setTimeout(resolve, 700))
+    assert.equal(count(scratch.db, 'select count(*) as n from pins'), 2)
+    assert.equal(
+        count(scratch.db, "select count(*) as n from pins_fts where pins_fts match 'alpha'"),
+        1,
+        'the retried sync did not reach pins_fts'
+    )
+})
+
+test('a deferred sync that failed for a reason other than the lock is not re-attempted', async t => {
+    const tree = pinTree(t)
+    writePin(tree.projectMemories, 'notes/alpha', '# Alpha\nbody')
+    const scratch = scratchIndex(t)
+    const retries: number[] = []
+    const read = readPinsWith(
+        testDeps({
+            db: scratch.db,
+            cwd: tree.project,
+            sharedRoot: tree.sharedRoot,
+            toplevel: tree.project,
+        }),
+        'defer',
+        { retryDelaysMs: [20], onRetry: attempt => retries.push(attempt) }
+    )
+    // First attempt succeeds in this fixture; the closed handle then proves that a
+    // non-BUSY failure is not something a timer should keep retrying.
+    assert.notEqual(read.sync, null)
+    scratch.close()
+
+    const after = readPinsWith(
+        testDeps({
+            db: scratch.db,
+            cwd: tree.project,
+            sharedRoot: tree.sharedRoot,
+            toplevel: tree.project,
+        }),
+        'defer',
+        { retryDelaysMs: [20], onRetry: attempt => retries.push(attempt) }
+    )
+    assert.equal(after.sync, null)
+    await new Promise(resolve => setTimeout(resolve, 80))
+    assert.deepEqual(retries, [], 'a closed store was treated as a locked one')
 })

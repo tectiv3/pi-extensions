@@ -65,10 +65,23 @@ export interface QuestionScore {
     /** Correct samples summed over the arms that ran (0..arms*samples). */
     correct: number
     wrong: number
+    /**
+     * §9.2's per-question verdict: passed the mechanical gate **and** the
+     * baseline-fails warm-up. Only a gated question can be usable.
+     */
+    gated: boolean
     /** Correct by majority of 3. */
     baseline: boolean | null // null when the arm did not run
     treatment: boolean | null
 }
+
+/**
+ * A question as the run sees it: the gate's shape plus the verdict §9.2 requires the question
+ * to carry. `gated` is true only when the question passed both the mechanical gate and the
+ * baseline-fails warm-up; absent means "never graded", which is **not** the same statement as
+ * "graded and uninformative".
+ */
+export type RunQuestion = EvalQuestion & { gated?: boolean }
 
 export interface EvalReport {
     scores: QuestionScore[]
@@ -170,7 +183,7 @@ export function buildArmCommand(input: {
 }
 
 /** §9.2 decision rule: majority per question, then exact McNemar on the paired outcomes. */
-export function scoreRun(samples: SampleResult[], questions: EvalQuestion[]): EvalReport {
+export function scoreRun(samples: SampleResult[], questions: RunQuestion[]): EvalReport {
     const scores: QuestionScore[] = questions.map(q => {
         const forQuestion = samples.filter(s => s.question === q.id)
         const correct = forQuestion.filter(s => s.correct).length
@@ -178,6 +191,7 @@ export function scoreRun(samples: SampleResult[], questions: EvalQuestion[]): Ev
             id: q.id,
             correct,
             wrong: forQuestion.length - correct,
+            gated: q.gated === true,
             baseline: majority(forQuestion.filter(s => s.arm === 'baseline')),
             treatment: majority(forQuestion.filter(s => s.arm === 'treatment')),
         }
@@ -187,6 +201,11 @@ export function scoreRun(samples: SampleResult[], questions: EvalQuestion[]): Ev
     let treatmentOnly = 0
     let usable = 0
     for (const score of scores) {
+        // The §9.2 floor is "questions that passed the gate and the warm-up **and** were
+        // graded in both arms", not "questions that were run": a set the baseline already
+        // answers produces zero discordant pairs and would otherwise read "no evidence"
+        // where the spec demands "eval infeasible".
+        if (!score.gated) continue
         if (score.baseline === null || score.treatment === null) continue
         usable += 1
         if (score.baseline && !score.treatment) baselineOnly += 1
@@ -219,7 +238,7 @@ export function scoreRun(samples: SampleResult[], questions: EvalQuestion[]): Ev
  * one: dropping it would silently un-pair the question and flatter whichever arm failed.
  */
 export async function runEval(opts: {
-    questions: EvalQuestion[]
+    questions: RunQuestion[]
     extensionPath: string
     sessionDir?: string
     samples?: number
@@ -337,7 +356,7 @@ export function formatResultsTable(report: EvalReport): string {
 }
 
 /** Loads a `questions.json`; the shape here is the gate's acceptance contract. */
-export function loadQuestions(file: string): EvalQuestion[] {
+export function loadQuestions(file: string): RunQuestion[] {
     const raw: unknown = JSON.parse(fs.readFileSync(file, 'utf8'))
     const list = Array.isArray(raw)
         ? raw
@@ -489,6 +508,9 @@ function mark(value: boolean | null): string {
 }
 
 function discordanceLabel(score: QuestionScore): string {
+    // Never counted, whatever the samples say: visible here so a question set that lost its
+    // gate is not silently read as a run with no effect.
+    if (!score.gated) return 'ungated'
     if (score.baseline === null || score.treatment === null) return 'unpaired'
     if (score.baseline === score.treatment) {
         return score.baseline ? 'agree-correct' : 'agree-wrong'
@@ -610,7 +632,7 @@ function validateQuestion(
     index: number,
     file: string,
     seen: Set<string>
-): EvalQuestion {
+): RunQuestion {
     const where = `${file}: question ${index}`
     if (typeof entry !== 'object' || entry === null)
         throw new Error(`${where} is not an object`)
@@ -634,6 +656,10 @@ function validateQuestion(
         project,
         prompt: requireString(raw.prompt, `${where}: prompt`),
         required: required.map((fact, at) => requireString(fact, `${where}: required[${at}]`)),
+        // §9.2: required, not defaulted. A question file without the verdict is the
+        // exact state that made the floor decorative — the harness has no proof the
+        // gate and the warm-up ran, so it must not accept the question as graded.
+        gated: requireBoolean(raw.gated, `${where}: gated`),
         ...(Array.isArray(raw.forbidden)
             ? {
                   forbidden: raw.forbidden.map((fact, at) =>
@@ -642,6 +668,16 @@ function validateQuestion(
               }
             : {}),
     }
+}
+
+function requireBoolean(value: unknown, where: string): boolean {
+    if (typeof value !== 'boolean') {
+        throw new Error(
+            `${where} must be a boolean: true only when the question passed both the ` +
+                'search gate and the baseline-fails warm-up (§9.2)'
+        )
+    }
+    return value
 }
 
 function requireString(value: unknown, where: string): string {

@@ -171,9 +171,12 @@ export function openIndex(indexPath: string = defaultIndexPath()): DatabaseSync 
     const db = new DatabaseSync(indexPath)
     try {
         // Per-connection state and lock-free when the mode is already WAL, so
-        // these stay ahead of the version check on every open.
-        db.exec('pragma journal_mode = WAL')
+        // these stay ahead of the version check on every open. The order is
+        // load-bearing: `journal_mode = WAL` is a **write** on a database that is
+        // not already in WAL mode, so with no busy handler installed it throws
+        // `database is locked` (errcode 5) instantly instead of waiting (§5.0).
         db.exec('pragma busy_timeout = 5000')
+        db.exec('pragma journal_mode = WAL')
         const version = readUserVersion(db)
         if (version !== SCHEMA_VERSION) {
             // 0 is a fresh database; anything else is a schema we do not

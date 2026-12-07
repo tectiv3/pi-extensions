@@ -37,6 +37,9 @@ import {
 
 export const QUERY_NAME = 'log_query'
 
+/** §5.7 default when the caller injects no `busyTimeoutMs`. */
+export const QUERY_BUSY_TIMEOUT_MS = 5000
+
 export const QUERY_DESCRIPTION = `Run one read-only SQL statement over the log index.
 
 Tables and columns:
@@ -45,7 +48,7 @@ blocks(id, session, seq, blk, entry_id, role, kind, tool, ts, model, text)
 pins(id, scope, project, key, path, first_line, body, refs, mtime)
 blocks_fts(text) / pins_fts(body): FTS5 external content, join on rowid.
 
-Only SELECT/WITH, one statement; no ATTACH/PRAGMA/RECURSIVE. At most 200 rows and 2 000 chars per cell are returned. FTS5 example:
+Only SELECT/WITH, one statement; no ATTACH/PRAGMA/RECURSIVE. At most 200 rows, 2 000 chars per cell and 40 000 chars of output are returned, on a connection that is deliberately **not** scope-filtered: the SQL names the rows it wants. FTS5 example:
 select b.session, b.seq, b.role, snippet(blocks_fts, 0, '[', ']', '…', 10) from blocks_fts join blocks b on b.id = blocks_fts.rowid where blocks_fts match '"compaction"' order by rank limit 5
 
 The statement runs on a read-only connection and blocks the process while it runs, so add your own filters and LIMIT.`
@@ -79,7 +82,11 @@ export async function logQuery(deps: LogDeps, input: QueryInput): Promise<ToolRe
     try {
         db = new DatabaseSync(target, { readOnly: true })
         db.exec('pragma query_only = 1')
-        db.exec('pragma busy_timeout = 5000')
+        // The injected value, not a literal: a test that shortens the lock wait must
+        // shorten it for this second connection too (§5.7).
+        db.exec(
+            `pragma busy_timeout = ${Math.max(0, Math.floor(deps.busyTimeoutMs ?? QUERY_BUSY_TIMEOUT_MS))}`
+        )
     } catch (error) {
         // No read-write retry, by design (§6) — say which condition it was.
         return failure(

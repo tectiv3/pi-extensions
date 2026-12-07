@@ -30,7 +30,7 @@ const HEAD_BYTES = 8192
 
 export const READ_DESCRIPTION = `Read verbatim entries from the session's JSONL file (not the index): one line per entry, prefixed with "seq<TAB>".
 
-seq is the 0-based line index with the session header at 0 — the same numbering as blocks.seq and sessions.entries, so a search hit reads with fromSeq = toSeq = seq. Out-of-range seqs are clamped and reported. 'session' takes a full id or a unique prefix; if the id is not indexed, both corpus roots are scanned by header id (a prefix matching several sessions returns the candidates instead of guessing). No redaction: secrets appear as written. Output is cut with a note past maxChars (default ${DEFAULT_MAX_CHARS}).`
+seq is the 0-based line index with the session header at 0 — the same numbering as blocks.seq and sessions.entries, so a search hit reads with fromSeq = toSeq = seq. Out-of-range seqs are clamped and reported. 'session' takes a full id or a unique prefix; if the id is not indexed, both corpus roots are scanned by header id (a prefix matching several sessions returns the candidates instead of guessing). No redaction: secrets appear as written. Not scope-filtered: an id resolves against the whole index, because a read tool that silently hides the id it was handed would lie. Output is cut with a note past maxChars (default ${DEFAULT_MAX_CHARS}).`
 
 export const READ_PARAMETERS = {
     type: 'object',

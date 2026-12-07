@@ -200,13 +200,19 @@ function renderCell(value: unknown): string {
 
 /**
  * §6: 200 rows max, each cell truncated to 2 000 chars, truncation notes collected.
+ *
+ * `maxTotalChars` bounds the **product**: 200 rows × 3 cells × 2 000 chars is
+ * ~1.2 MB of tool result for one call, which is a context cost the per-cell cap
+ * cannot see. The row loop stops at the budget and the rows it did not render are
+ * reported by the same note the row cap uses.
  */
 export function renderLogQueryRows(
     rows: Array<Record<string, unknown>>,
-    opts?: { maxRows?: number; maxCellChars?: number }
+    opts?: { maxRows?: number; maxCellChars?: number; maxTotalChars?: number }
 ): { text: string; notes: string[] } {
     const maxRows = opts?.maxRows ?? 200
     const maxCellChars = opts?.maxCellChars ?? 2000
+    const maxTotalChars = opts?.maxTotalChars ?? 40_000
     if (rows.length === 0) return { text: '(no rows)', notes: [] }
 
     const columns = Object.keys(rows[0])
@@ -214,18 +220,34 @@ export function renderLogQueryRows(
     const lines = [columns.join('|')]
 
     let truncatedCells = 0
+    let budgetHit = false
+    let used = lines[0].length
     for (const row of shown) {
         const cells = columns.map(column => {
             const cell = truncateCell(renderCell(row[column]), maxCellChars)
             if (cell.truncated) truncatedCells++
             return cell.text
         })
-        lines.push(cells.join('|'))
+        const line = cells.join('|')
+        // One row is always rendered, so a result is never reported as empty by
+        // the budget alone; the cap bounds the row loop, not a single row's width.
+        if (lines.length > 1 && used + line.length + 1 > maxTotalChars) {
+            budgetHit = true
+            break
+        }
+        lines.push(line)
+        used += line.length + 1
     }
 
     const notes: string[] = []
-    const hidden = rows.length - shown.length
-    if (hidden > 0) notes.push(`${hidden} more rows not shown`)
+    const hidden = rows.length - (lines.length - 1)
+    if (hidden > 0) {
+        notes.push(
+            budgetHit
+                ? `${hidden} more rows not shown (output capped at ${maxTotalChars} chars)`
+                : `${hidden} more rows not shown`
+        )
+    }
     if (truncatedCells > 0) {
         notes.push(
             `${truncatedCells} cell${truncatedCells === 1 ? '' : 's'} truncated at ${maxCellChars} chars`

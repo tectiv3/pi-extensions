@@ -248,20 +248,7 @@ function insertFromPath(
     record.toplevel =
         record.cwd.length > 0 ? (options.toplevel ?? gitToplevel)(record.cwd) : null
 
-    const conflict = claimId(db, record)
-    if (conflict !== null && conflict.kept !== record.path) {
-        return {
-            id: record.id,
-            status: 'skipped',
-            blocksAdded: 0,
-            entries: 0,
-            offset: 0,
-            reason: `duplicate session id ${record.id} (kept ${conflict.kept})`,
-            conflict,
-        }
-    }
-    const result = insertRows(db, record, buffer, entry.mtime, 'appended')
-    return conflict === null ? result : { ...result, conflict }
+    return insertRows(db, record, buffer, entry.mtime, 'appended')
 }
 
 /**
@@ -423,6 +410,24 @@ function insertRows(
     mtime: number,
     status: 'appended' | 'reindexed'
 ): FileSyncResult {
+    // §5.4's duplicate-id policy belongs here, not on the new-file path alone: every
+    // whole-file insert reaches this point, so it is the one place that can take
+    // another session's rows away with `delete ... where path = ? or id = ?`. The
+    // claim is decided from **this** stat's mtime, never a caller's stale copy.
+    const conflict = claimId(db, { ...record, mtime })
+    if (conflict !== null && conflict.kept !== record.path) {
+        // Only this path's own stale row goes: the id belongs to a fresher file.
+        deletePathRows(db, record.path)
+        return {
+            id: record.id,
+            status: 'skipped',
+            blocksAdded: 0,
+            entries: 0,
+            offset: 0,
+            reason: `duplicate session id ${record.id} (kept ${conflict.kept})`,
+            conflict,
+        }
+    }
     deleteRows(db, record.path, record.id)
     const parsed = parseComplete(buffer, 0, 0)
     const added = insertBlocks(db, record.id, parsed.rows)
@@ -452,6 +457,7 @@ function insertRows(
         blocksAdded: added,
         entries: parsed.entries,
         offset: parsed.localOffset,
+        ...(conflict === null ? {} : { conflict }),
     }
 }
 
@@ -489,11 +495,16 @@ function parseComplete(buffer: Buffer, base: number, seqStart: number): ParsedTa
 
 /** §5.4 gone-removal. Returns the number of rows deleted. */
 function removeGone(db: DatabaseSync, scan: PathScanResult, files: FileSyncResult[]): number {
-    const roots = scan.roots.map(root => root.path)
+    const roots = scan.roots
     // A root that could not be listed makes every row under it look gone. §5.4:
     // skip removal entirely rather than treat "errors" as "nothing is there".
-    const rootFailed = scan.errors.some(error => roots.some(root => root === error.path))
+    const rootFailed = scan.errors.some(error => roots.some(root => root.path === error.path))
     if (rootFailed) return 0
+    // §5.4/§8.1: an **absent** root is not an empty one. A root that vanished (an
+    // unmounted volume, an NFS blip, a `mv` during a backup) reports no error, so
+    // every row under it would otherwise be deleted — and the next warm pass would
+    // then re-read the whole corpus on the main thread.
+    const absentRoots = roots.filter(root => !root.present).map(root => root.path)
 
     const seen = new Set(scan.files.map(entry => entry.path))
     // Rows under an unreadable directory are protected too; without that, a
@@ -504,7 +515,9 @@ function removeGone(db: DatabaseSync, scan: PathScanResult, files: FileSyncResul
     for (const row of db.prepare('select id, path from sessions').all()) {
         const sessionPath = String(row['path'])
         if (seen.has(sessionPath)) continue
-        if (!roots.some(root => isUnder(sessionPath, root))) continue
+        if (!roots.some(root => isUnder(sessionPath, root.path))) continue
+        // "Nothing was found there" is not "nothing is there".
+        if (absentRoots.some(root => isUnder(sessionPath, root))) continue
         // Still on disk but missed by the scan: a scan error, not a deletion.
         if (fs.existsSync(sessionPath)) continue
         if (protectedPaths.some(prefix => isUnder(sessionPath, prefix))) continue
@@ -539,6 +552,17 @@ function deleteRows(db: DatabaseSync, filePath: string, id: string): void {
     const removeBlocks = db.prepare('delete from blocks where session = ?')
     for (const row of stale) removeBlocks.run(String(row['id']))
     db.prepare('delete from sessions where path = ? or id = ?').run(filePath, id)
+}
+
+/**
+ * Deletes one path's rows and nothing else. The `or id = ?` form is wrong here:
+ * the id is the one another, fresher file owns (§5.4).
+ */
+function deletePathRows(db: DatabaseSync, filePath: string): void {
+    const stale = db.prepare('select id from sessions where path = ?').all(filePath)
+    const removeBlocks = db.prepare('delete from blocks where session = ?')
+    for (const row of stale) removeBlocks.run(String(row['id']))
+    db.prepare('delete from sessions where path = ?').run(filePath)
 }
 
 function insertBlocks(db: DatabaseSync, session: string, rows: ParsedBlock[]): number {

@@ -40,6 +40,14 @@ import { isBusyError, openIndex } from './schema.ts'
 /** §5.7: enough attempts to outlast a multi-file tail pass, not enough to hang. */
 export const BUILD_ATTEMPTS = 3
 
+/**
+ * §5.2: the wall-clock bound on one worker build. A build is ~4 s on today's
+ * corpus and scales with the log, so this is ~75× headroom — it exists to turn a
+ * hung read (network mount, FIFO, filesystem stall) into an error string instead
+ * of a tool call that never settles.
+ */
+export const BUILD_WATCHDOG_MS = 5 * 60_000
+
 export interface BuildJob {
     indexPath: string
     sessionsRoot?: string
@@ -78,6 +86,8 @@ export interface WorkerBuildOptions {
     workerPath?: string
     workerFactory?: WorkerFactory
     onProgress?: (progress: BuildProgress) => void
+    /** Wall-clock limit for the whole build; `BUILD_WATCHDOG_MS` when absent. */
+    timeoutMs?: number
 }
 
 /**
@@ -117,7 +127,7 @@ const WORKER_EXEC_ARGV = ['--no-warnings']
  * Rejection is typed by cause, because the caller's response differs: a
  * `WorkerUnavailableError` means "no worker here, build synchronously"; any
  * other error is a real build failure (fatal scan error, busy after every
- * retry) that the caller surfaces as an error string.
+ * retry, or the watchdog expiring) that the caller surfaces as an error string.
  */
 export function runBuildInWorker(options: WorkerBuildOptions): Promise<RebuildResult> {
     const entry = options.workerPath ?? resolveWorkerPath()
@@ -138,19 +148,38 @@ export function runBuildInWorker(options: WorkerBuildOptions): Promise<RebuildRe
             new WorkerUnavailableError(`worker did not start: ${reason(error)}`)
         )
     }
+    const timeoutMs = Math.max(1, Math.floor(options.timeoutMs ?? BUILD_WATCHDOG_MS))
 
     return new Promise<RebuildResult>((resolve, reject) => {
         let settled = false
         let started = false
+        // A holder, not a bare `let`: `finish` needs to clear a timer it does not create.
+        const watchdog: { timer?: ReturnType<typeof setTimeout> } = {}
         const finish = (settle: () => void): void => {
             if (settled) return
             settled = true
+            if (watchdog.timer !== undefined) clearTimeout(watchdog.timer)
             worker.removeAllListeners()
             // The build is over either way; a worker that kept a handle open would
             // otherwise outlive the promise.
             void worker.terminate().catch(() => undefined)
             settle()
         }
+        // A plain `Error`, deliberately: `WorkerUnavailableError` would send the
+        // caller to the synchronous rebuild on the main thread, which is the one
+        // outcome a hung build must not produce (§5.2, §5.6).
+        watchdog.timer = setTimeout(() => {
+            finish(() =>
+                reject(
+                    new Error(
+                        `build worker timed out after ${timeoutMs} ms ` +
+                            `(no result; the worker was terminated)`
+                    )
+                )
+            )
+        }, timeoutMs)
+        // A pending watchdog must not keep the process alive on its own.
+        watchdog.timer.unref()
         worker.on('message', (message: unknown) => {
             if (!isBuildMessage(message)) return
             if (message.type === 'progress') {

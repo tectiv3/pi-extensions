@@ -88,7 +88,8 @@ test('a cold database is created and /log registers against it', t => {
 
     assert.ok(fs.existsSync(process.env.LOGMEM_INDEX_PATH ?? ''), 'index.db was not created')
     assert.deepEqual([...pi.commands.keys()], ['log'])
-    assert.deepEqual([...pi.hooks.keys()], ['session_start'])
+    // §7's injection hook is registered here too; it is the only addition since 1a.
+    assert.deepEqual([...pi.hooks.keys()].sort(), ['before_agent_start', 'session_start'])
 })
 
 test('/log reindex builds the whole index and /log stats reports it', t => {

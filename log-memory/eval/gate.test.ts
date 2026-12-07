@@ -118,6 +118,110 @@ test('rule 1 is case-insensitive', async () => {
     }
 })
 
+test('a fact written only into docs/plans does not fail the gate', async () => {
+    const root = tempRoot()
+    try {
+        const project = makeProject(root)
+        // The §9.2 pool table lists the literals it gates, so the spec file is a hit for
+        // every candidate. Measured before the exclusion: q5_k_m and vast-pearl
+        // first-matched docs/plans/log-memory-spec.md in this very repo.
+        write(
+            path.join(project, 'docs', 'plans', 'log-memory-spec.md'),
+            '| quant that was not picked up | q5_k_m | pass |\n| vast-pearl install | vast-pearl | fail (1) |\n'
+        )
+        write(path.join(project, 'src', 'app.ts'), 'export const x = 1\n')
+
+        const result = await gateQuestion(question(project, ['q5_k_m', 'vast-pearl']), {
+            corpusRoots: [],
+        })
+
+        assert.equal(result.pass, true)
+        assert.deepEqual(result.leaks, [])
+        assert.deepEqual(result.nonDistinctive, [])
+    } finally {
+        fs.rmSync(root, { recursive: true, force: true })
+    }
+})
+
+test('the docs/plans exclusion does not blind the gate to the rest of the tree', async () => {
+    const root = tempRoot()
+    try {
+        const project = makeProject(root)
+        write(path.join(project, 'docs', 'plans', 'spec.md'), 'q5_k_m is a candidate\n')
+        write(path.join(project, 'src', 'quant.ts'), "export const quant = 'q5_k_m'\n")
+
+        const result = await gateQuestion(question(project, ['q5_k_m']), { corpusRoots: [] })
+
+        assert.equal(result.pass, false)
+        assert.equal(result.leaks.length, 1)
+        assert.equal(result.leaks[0].fact, 'q5_k_m')
+        assert.match(result.leaks[0].firstMatch ?? '', /src\/quant\.ts/)
+    } finally {
+        fs.rmSync(root, { recursive: true, force: true })
+    }
+})
+
+test('the docs/plans exclusion is nested and reproduced by the Node fallback', async () => {
+    const root = tempRoot()
+    try {
+        const project = makeProject(root)
+        write(path.join(project, 'a', 'docs', 'plans', 'b', 'spec.md'), 'xterm-ghostty\n')
+
+        const viaNode = await gateQuestion(question(project, ['xterm-ghostty']), {
+            rgPath: path.join(root, 'no-such-rg'),
+            corpusRoots: [],
+        })
+        assert.equal(gate.lastGateBackend, 'node')
+        assert.equal(viaNode.pass, true)
+        assert.deepEqual(viaNode.leaks, [])
+
+        const viaRg = await gateQuestion(question(project, ['xterm-ghostty']), {
+            corpusRoots: [],
+        })
+        assert.equal(gate.lastGateBackend, 'rg')
+        assert.equal(viaRg.pass, true)
+
+        // Same file with the plans segment renamed must be a hit, so the pass above is the
+        // exclusion and not an unreadable or binary file.
+        write(path.join(project, 'a', 'docs', 'planz', 'b', 'spec.md'), 'xterm-ghostty\n')
+        const nested = await gateQuestion(question(project, ['xterm-ghostty']), {
+            corpusRoots: [],
+        })
+        assert.equal(nested.pass, false)
+        assert.match(nested.leaks[0].firstMatch ?? '', /docs\/planz/)
+    } finally {
+        fs.rmSync(root, { recursive: true, force: true })
+    }
+})
+
+/**
+ * Pins the glob shape rather than the exclusion list: an absolute `!` glob silently excludes
+ * nothing in ripgrep, so a corpus root nested deep inside the project is the case that
+ * distinguishes a cwd-relative `!**` + separator glob from anything path-containing.
+ *
+ * Do not write a literal glob with two stars followed by a slash in here: the two stars and the
+ * slash close this comment (it happened, and surfaced as a bogus "cannot find name" error).
+ */
+test('the corpus exclusion globs reach a nested corpus root (cwd-relative, not absolute)', async () => {
+    const root = tempRoot()
+    try {
+        const project = makeProject(root)
+        const corpus = path.join(project, 'deep', 'agent', 'sessions')
+        write(path.join(corpus, 'session.jsonl'), 'the drive is SHGP31\n')
+        write(path.join(project, 'src', 'app.ts'), 'export const x = 1\n')
+
+        const result = await gateQuestion(question(project, ['SHGP31']), {
+            corpusRoots: [corpus],
+        })
+
+        assert.equal(gate.lastGateBackend, 'rg')
+        assert.equal(result.pass, true)
+        assert.deepEqual(result.leaks, [])
+    } finally {
+        fs.rmSync(root, { recursive: true, force: true })
+    }
+})
+
 test('rule 1 searches fixed strings, not regexes', async () => {
     const root = tempRoot()
     try {

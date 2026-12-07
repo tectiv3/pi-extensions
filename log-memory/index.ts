@@ -1,6 +1,6 @@
 /**
- * log-memory — §5.0 bootstrap, the lazy cold start, the four §6 tools and
- * `/log stats` / `/log reindex`.
+ * log-memory — §5.0 bootstrap, the lazy cold start, the four §6 tools, §7's
+ * injected section and `/log stats` / `/log pins` / `/log reindex`.
  *
  * Registration must not depend on a *completed* build, only on the **open**:
  * §5.2 starts a build from a tool call, so requiring an index before registering
@@ -16,6 +16,11 @@
  * If the store cannot be opened, nothing registers and one warning line is
  * emitted from `session_start`, the first hook where `ctx.ui` exists (§5.6).
  * Nothing throws out of a hook.
+ *
+ * §7's section is the one part that is registered **only** when the store opened:
+ * the prose names the four tools, so injecting it beside no tools would point the
+ * model at calls that do not exist. `/log pins` is that section's explicit refresh
+ * as well as §8.1's DB sync.
  */
 
 import type { DatabaseSync } from 'node:sqlite'
@@ -32,26 +37,38 @@ import {
 } from './store/db.ts'
 import { SCHEMA_VERSION } from './store/schema.ts'
 import { scanCorpus } from './store/scan.ts'
+import { createInjection } from './inject/cache.ts'
+import { installSection } from './inject/install.ts'
+import { readPins } from './inject/reader.ts'
+import { pinsReport } from './inject/report.ts'
 import { registerLogTools } from './tools/register.ts'
 
 export const LOG_COMMAND = 'log'
-export const LOG_USAGE = 'usage: /log stats | /log reindex'
+export const LOG_USAGE = 'usage: /log stats | /log reindex | /log pins'
 
 export default function logMemory(pi: ExtensionAPI): void {
     // §5.0: the open is what registration depends on — milliseconds, no build.
     const opened = openStore()
     const openError = opened.error
 
+    // §7: one section, built lazily on the first turn and cached for the session.
+    // Created before the gate because nothing in it touches the store until a
+    // build, and `/log pins` is the explicit refresh.
+    const injection = createInjection((cwd, mode) => readPins(cwd, mode))
+    let resetSection: (() => void) | undefined
+
     if (opened.db !== undefined) {
         // §6: "Registered only when the DB opens." The tools call `ensureIndex()`
         // themselves, so a cold (empty or absent) index still registers and builds
         // from the first tool call — the reason registration cannot wait for a build.
         registerLogTools(pi)
+        // The guidance names the tools, so it is only injected when they exist.
+        resetSection = installSection(pi, injection)
 
         pi.registerCommand(LOG_COMMAND, {
-            description: 'log-memory index: /log stats, /log reindex',
+            description: 'log-memory index: /log stats, /log pins, /log reindex',
             getArgumentCompletions: prefix =>
-                ['stats', 'reindex']
+                ['stats', 'pins', 'reindex']
                     .filter(verb => verb.startsWith(prefix.trim()))
                     .map(verb => ({
                         value: verb,
@@ -59,7 +76,9 @@ export default function logMemory(pi: ExtensionAPI): void {
                         description:
                             verb === 'stats'
                                 ? 'counts for the index and the corpus'
-                                : 'rebuild the whole index in place',
+                                : verb === 'pins'
+                                  ? 'rescan the pin stores, report and re-inject'
+                                  : 'rebuild the whole index in place',
                     })),
             handler: async (args: string, ctx: ExtensionCommandContext) => {
                 const verb = args.trim().split(/\s+/)[0] ?? ''
@@ -71,6 +90,15 @@ export default function logMemory(pi: ExtensionAPI): void {
                             return
                         }
                         report(ctx, statsText(db))
+                        return
+                    }
+                    if (verb === 'pins') {
+                        // §7: the explicit recompute. The build runs first because
+                        // §8.2 resolves pin refs against `sessions`, and a cold
+                        // index would report every ref as dangling.
+                        const status = await ensureIndex()
+                        const refreshed = injection.refresh(ctx.cwd)
+                        report(ctx, pinsReport(refreshed, indexNote(status)))
                         return
                     }
                     if (verb === 'reindex') {
@@ -98,6 +126,9 @@ export default function logMemory(pi: ExtensionAPI): void {
 
     let warned = false
     pi.on('session_start', (_event: unknown, ctx: ExtensionCommandContext) => {
+        // §7: a new session rebuilds the block on its first turn; the hook itself
+        // never depends on this, so a mode without `session_start` still injects.
+        resetSection?.()
         if (openError !== undefined) {
             if (warned) return
             warned = true
@@ -144,7 +175,26 @@ function reindexText(status: IndexStatus): string {
     )
 }
 
-function statsText(db: DatabaseSync): string {
+/**
+ * The `/log pins` index note: the section does not depend on the index, but the
+ * ref resolution in the sync does, so a build that did not finish is stated
+ * rather than hidden behind a `dangling` count that reads as real.
+ */
+function indexNote(status: IndexStatus): string | null {
+    if (status.state === 'failed') {
+        return `unavailable (${status.error ?? 'unknown error'}); pin refs not resolved`
+    }
+    if (status.state === 'warming') {
+        const progress = status.progress
+        return progress === undefined
+            ? 'warming; pin refs may not resolve yet'
+            : `warming ${progress.done}/${progress.total}; pin refs may not resolve yet`
+    }
+    return null
+}
+
+/** Exported for the §7 tripwire test: `/log stats` must count sections, not index them. */
+export function statsText(db: DatabaseSync): string {
     const count = (sql: string): number => {
         const row = db.prepare(sql).get()
         const value = row?.['n']

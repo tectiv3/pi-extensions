@@ -12,6 +12,15 @@
  * corpus; without the exclusion every question about that machine is "leaked" by the log it
  * is supposed to be answered from, which makes the home row ungateable by construction.
  *
+ * `docs/plans/**` is excluded for a different reason than `.git`: the §9.2 candidate pool
+ * table lives in `docs/plans/log-memory-spec.md`, i.e. inside the tree a question about this
+ * repo is scanned against, and the table lists the very literals it gates. Measured: a pool
+ * row first-matched the spec file itself (`q5_k_m`, `vast-pearl`), so the document poisons
+ * its own gate. Design documents are also the one tree location whose literal mentions are a
+ * *candidate list*, not the project's own facts — but the exclusion does mean a fact written
+ * only into a plan doc no longer fails the gate, which is why the baseline-fails warm-up is
+ * mandatory: the baseline can still read those files.
+ *
  * Rule 2 (distinctive fact): the string test alone is too weak. The spec measured `240` and
  * `killed` passing rule 1 while a model answers both without memory; rarity of the literal is
  * not evidence that the log is necessary. So each fact must also be something a model is
@@ -64,6 +73,12 @@ const SESSION_DIR_ENV = 'PI_CODING_AGENT_SESSION_DIR'
 
 /** Files a session/subagent store leaves behind. */
 const SESSION_FILE_RE = /\.(?:jsonl|meta|async|pid)$/
+
+/** Directories excluded by name at any depth, in both backends. */
+const EXCLUDED_DIR_NAMES = new Set(['.git', 'node_modules'])
+
+/** Project-relative path prefixes excluded at any depth, in both backends. */
+const EXCLUDED_PATH_PREFIXES: ReadonlyArray<ReadonlyArray<string>> = [['docs', 'plans']]
 
 const MAX_FIRST_MATCH = 200
 
@@ -463,13 +478,15 @@ function scanWithNode(project: string, fact: string, corpusRoots: string[]): Sca
             if (entry.isSymbolicLink()) continue
 
             if (entry.isDirectory()) {
-                if (entry.name === '.git' || entry.name === 'node_modules') continue
+                if (EXCLUDED_DIR_NAMES.has(entry.name)) continue
+                if (isExcludedRelative(path.relative(project, abs))) continue
                 if (corpusRoots.some(root => isInside(abs, root))) continue
                 stack.push(abs)
                 continue
             }
 
             if (!entry.isFile()) continue
+            if (isExcludedRelative(path.relative(project, abs))) continue
             if (corpusRoots.some(root => isInside(abs, root))) continue
 
             const fileResult = scanFile(abs, needle, project)
@@ -524,9 +541,13 @@ function scanFile(
     }
 }
 
-/** Globs are matched against paths relative to the search root (the project). */
+/**
+ * Globs are matched against paths relative to the search root (the project). An absolute
+ * `!` glob does not exclude anything in ripgrep — it silently no-ops — so every glob here is
+ * cwd-relative and `**`-prefixed to reach nested directories too.
+ */
 function excludeArgs(project: string, corpusRoots: string[]): string[] {
-    const globs = ['!**/.git/**', '!**/node_modules/**']
+    const globs = ['!**/.git/**', '!**/node_modules/**', '!**/docs/plans/**']
     for (const root of corpusRoots) {
         const relative = path.relative(project, root)
         if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) continue
@@ -538,6 +559,18 @@ function excludeArgs(project: string, corpusRoots: string[]): string[] {
 
 function escapeGlob(value: string): string {
     return value.replace(/[\\*?[\]{}]/g, match => `\\${match}`)
+}
+
+/** Same exclusions as `excludeArgs`, expressed as a path test for the Node fallback. */
+function isExcludedRelative(relative: string): boolean {
+    const segments = relative.split(path.sep).filter(Boolean)
+    return EXCLUDED_PATH_PREFIXES.some(prefix =>
+        segments.some(
+            (segment, index) =>
+                segment === prefix[0] &&
+                prefix.every((part, offset) => segments[index + offset] === part)
+        )
+    )
 }
 
 function resolveRgPath(explicit?: string): string | undefined {

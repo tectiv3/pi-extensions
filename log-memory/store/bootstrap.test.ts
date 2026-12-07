@@ -5,6 +5,7 @@ import * as path from 'node:path'
 import test, { type TestContext } from 'node:test'
 
 import logMemory from '../index.ts'
+import { closeStore, ensureIndex } from './db.ts'
 
 // `import.meta` is rejected by the repo's CommonJS tsconfig; the node test runner
 // hands each test file over as argv[1].
@@ -57,6 +58,7 @@ function useScratch(t: TestContext, options: { sessions?: string; blockers?: boo
         subagents: process.env.LOGMEM_SUBAGENTS_DIR,
     }
     t.after(() => {
+        closeStore()
         for (const [key, value] of [
             ['LOGMEM_INDEX_PATH', saved.index],
             ['LOGMEM_SESSIONS_DIR', saved.sessions],
@@ -223,11 +225,14 @@ test('an unopenable database registers nothing and warns exactly once from sessi
     assert.match(sink[0].message, /no \/log command registered/)
 })
 
-test('a working database stays silent on session_start', t => {
+test('a working database stays silent on session_start', async t => {
     useScratch(t)
     const pi = fakePi()
     logMemory(pi as never)
     const sink: Array<{ message: string; severity: string }> = []
     pi.hooks.get('session_start')({ type: 'session_start', reason: 'startup' }, fakeCtx(sink))
+    // §5.2 starts the cold build from this hook; joining it keeps the assertions
+    // and the scratch-directory cleanup deterministic.
+    assert.equal((await ensureIndex()).state, 'ready')
     assert.deepEqual(sink, [])
 })

@@ -1,5 +1,5 @@
 /**
- * log-memory — §5.0 bootstrap, plus `/log stats` and `/log reindex` (step 1a).
+ * log-memory — §5.0 bootstrap, the lazy cold start, `/log stats` and `/log reindex`.
  *
  * Registration must not depend on a *completed* build, only on the **open**:
  * §5.2 starts a build from a tool call, so requiring an index before registering
@@ -7,35 +7,40 @@
  * exists for. `mkdir -p` is part of that open — without it a genuine first-ever
  * run is the `SQLITE_CANTOPEN` case §5.0 exists to prevent, not a cold DB.
  *
+ * The build itself starts on `session_start` (fire and forget: the session never
+ * waits for it) and lazily on the first `ensureIndex()` from a tool. Both go
+ * through `store/db.ts`, so there is one rebuild per process, not one per entry
+ * point. `/log reindex` is the same single-flight path with the explicit trigger.
+ *
  * If the store cannot be opened, nothing registers and one warning line is
  * emitted from `session_start`, the first hook where `ctx.ui` exists (§5.6).
  * Nothing throws out of a hook.
  */
 
-import * as fs from 'node:fs'
 import type { DatabaseSync } from 'node:sqlite'
 
 import type { ExtensionAPI, ExtensionCommandContext } from '@earendil-works/pi-coding-agent'
 
-import { rebuildIndex } from './store/rebuild.ts'
-import { defaultIndexPath, openIndex, SCHEMA_VERSION, storeDir } from './store/schema.ts'
+import {
+    ensureIndex,
+    getDb,
+    indexDbPath,
+    indexStatus,
+    openStore,
+    type IndexStatus,
+} from './store/db.ts'
+import { SCHEMA_VERSION } from './store/schema.ts'
 import { scanCorpus } from './store/scan.ts'
 
 export const LOG_COMMAND = 'log'
 export const LOG_USAGE = 'usage: /log stats | /log reindex'
 
 export default function logMemory(pi: ExtensionAPI): void {
-    let db: DatabaseSync | undefined
-    let openError: string | undefined
-    try {
-        fs.mkdirSync(storeDir(), { recursive: true })
-        db = openIndex()
-    } catch (error) {
-        openError = reason(error)
-    }
+    // §5.0: the open is what registration depends on — milliseconds, no build.
+    const opened = openStore()
+    const openError = opened.error
 
-    if (db !== undefined) {
-        const handle = db
+    if (opened.db !== undefined) {
         pi.registerCommand(LOG_COMMAND, {
             description: 'log-memory index: /log stats, /log reindex',
             getArgumentCompletions: prefix =>
@@ -53,22 +58,27 @@ export default function logMemory(pi: ExtensionAPI): void {
                 const verb = args.trim().split(/\s+/)[0] ?? ''
                 try {
                     if (verb === 'stats') {
-                        report(ctx, statsText(handle))
+                        const db = getDb()
+                        if (db === undefined) {
+                            report(ctx, 'log-memory: index unavailable', 'warning')
+                            return
+                        }
+                        report(ctx, statsText(db))
                         return
                     }
                     if (verb === 'reindex') {
-                        const result = rebuildIndex(handle)
-                        const notes = [
-                            result.conflicts > 0 ? `${result.conflicts} id conflicts` : '',
-                            result.skipped > 0 ? `${result.skipped} skipped` : '',
-                        ].filter(part => part.length > 0)
-                        report(
-                            ctx,
-                            `log-memory: reindexed ${result.sessions} sessions, ${result.blocks} blocks in ${result.elapsedMs} ms` +
-                                (notes.length > 0
-                                    ? ` (${notes.join(', ')}; /log stats shows which)`
-                                    : '')
-                        )
+                        // §5.2: the explicit trigger, through the same single-flight
+                        // path a tool call uses — never a second concurrent rebuild.
+                        const status = await ensureIndex({ reindex: true })
+                        if (status.state === 'failed') {
+                            report(
+                                ctx,
+                                `log-memory: /log reindex failed: ${status.error}`,
+                                'warning'
+                            )
+                            return
+                        }
+                        report(ctx, reindexText(status))
                         return
                     }
                     report(ctx, LOG_USAGE)
@@ -81,15 +91,19 @@ export default function logMemory(pi: ExtensionAPI): void {
 
     let warned = false
     pi.on('session_start', (_event: unknown, ctx: ExtensionCommandContext) => {
-        if (openError === undefined || warned) return
-        warned = true
-        const line = `log-memory: index unavailable (${openError}); no /log command registered`
-        try {
-            if (ctx?.ui) ctx.ui.notify(line, 'warning')
-            else console.warn(line)
-        } catch {
-            console.warn(line)
+        if (openError !== undefined) {
+            if (warned) return
+            warned = true
+            warn(
+                ctx,
+                `log-memory: index unavailable (${openError}); no /log command registered`
+            )
+            return
         }
+        // §5.2 cold start: fire and forget. Awaiting here would make opening a
+        // session wait for a multi-second build, which is the blocking this step
+        // exists to remove; tools report "index warming (n/total)" meanwhile.
+        void ensureIndex()
     })
 }
 
@@ -100,6 +114,30 @@ function report(ctx: ExtensionCommandContext, text: string, severity = 'info'): 
     } catch {
         console.log(text)
     }
+}
+
+function warn(ctx: ExtensionCommandContext | undefined, line: string): void {
+    try {
+        if (ctx?.ui) ctx.ui.notify(line, 'warning')
+        else console.warn(line)
+    } catch {
+        console.warn(line)
+    }
+}
+
+function reindexText(status: IndexStatus): string {
+    const rebuild = status.rebuild
+    if (rebuild === undefined) return `log-memory: reindexed nothing (${status.build} build)`
+    const notes = [
+        status.build,
+        rebuild.conflicts > 0 ? `${rebuild.conflicts} id conflicts` : '',
+        rebuild.skipped > 0 ? `${rebuild.skipped} skipped` : '',
+    ].filter(part => part.length > 0)
+    return (
+        `log-memory: reindexed ${rebuild.sessions} sessions, ${rebuild.blocks} blocks in ` +
+        `${status.elapsedMs} ms (${notes.join(', ')})` +
+        (rebuild.conflicts > 0 || rebuild.skipped > 0 ? '; /log stats shows which' : '')
+    )
 }
 
 function statsText(db: DatabaseSync): string {
@@ -130,12 +168,13 @@ function statsText(db: DatabaseSync): string {
             : rows.map(row => `${String(row['corpus'])} ${Number(row['n'] ?? 0)}`).join(', ')
 
     const lines = [
-        `log-memory index: ${defaultIndexPath()} (schema v${SCHEMA_VERSION})`,
+        `log-memory index: ${indexDbPath()} (schema v${SCHEMA_VERSION})`,
         `sessions ${sessions}, blocks ${blocks}, pins ${pins}`,
         `corpus sessions: ${corpora(perCorpus)}`,
         `corpus blocks: ${corpora(blocksPerCorpus)}`,
         `system sections ${scan.counts.sections} (not indexed, §7)`,
         `subagents: ${scan.counts.metaWithoutJsonl} .meta without .jsonl, ${scan.counts.asyncWithoutJsonl} .async without transcript.jsonl`,
+        `last run: ${runText(indexStatus())}`,
     ]
     const missing = scan.roots.filter(root => !root.present)
     if (missing.length > 0) {
@@ -162,6 +201,30 @@ function statsText(db: DatabaseSync): string {
         )
     }
     return lines.join('\n')
+}
+
+/** §5.2: a warm pass is the steady state, so `/log stats` says which one ran. */
+function runText(status: IndexStatus): string {
+    if (status.state === 'failed') return `failed (${status.error ?? 'unknown error'})`
+    if (status.state === 'warming') {
+        const progress = status.progress
+        return progress === undefined
+            ? `warming (${status.elapsedMs} ms)`
+            : `warming ${progress.done}/${progress.total} (${status.elapsedMs} ms)`
+    }
+    if (status.rebuild !== undefined) {
+        return (
+            `${status.build} rebuild, ${status.rebuild.sessions} sessions, ` +
+            `${status.rebuild.blocks} blocks, ${status.elapsedMs} ms`
+        )
+    }
+    if (status.warm !== undefined) {
+        return (
+            `warm pass, ${status.warm.files} files, ${status.warm.changed} changed, ` +
+            `${status.warm.removed} removed, ${status.elapsedMs} ms`
+        )
+    }
+    return 'ready (no run in this process)'
 }
 
 function reason(error: unknown): string {

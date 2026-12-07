@@ -8,6 +8,10 @@ const SK_KEY = 'sk-localfake0123456789abcdef'
 const GITHUB_TOKEN = 'ghp_fakefakefakefakefake1234'
 const AWS_KEY = 'AKIAIOSFODNN7EXAMPLE'
 const SLACK_TOKEN = 'xoxb-1234567890-fakefakefake'
+// Hyphenated vendor shapes: the `sk-` body class has to cross `-`/`_` or these pass unmasked.
+const SK_PROJ_KEY = 'sk-proj-aB3dEf6hIj9lMn2pQr5tUv8xYz1AbCdEfGhIjKlMnOpQrStUvWxYzA3BlbkFJ'
+const SK_ANT_KEY =
+    'sk-ant-api03-Rz9Kx2Lm4Np6Qr8St0Uv2Wx4Yz6Ab8Cd0Ef2Gh4Ij6Kl8Mn0Op2Qr4St6Uv8Wx0Yz2-AA'
 const PEM_BLOCK = [
     '-----BEGIN RSA PRIVATE KEY-----',
     'MIIEowIBAAKCAQEAfakefakefakefakefakefakefakefakefakefakefakefake',
@@ -92,6 +96,53 @@ test('leaves a 64-char hex run embedded in a longer identifier untouched', () =>
 test('leaves a short sk- prefix untouched', () => {
     const short = `sk-${'a'.repeat(19)}`
     assert.equal(redactSecrets(`hint ${short}`), `hint ${short}`)
+})
+
+test('masks a hyphenated sk-proj- key in full', () => {
+    assert.equal(
+        redactSecrets(`OPENAI_API_KEY=${SK_PROJ_KEY}\n`),
+        'OPENAI_API_KEY=[REDACTED:sk-key]\n'
+    )
+    // "in full" means no tail of the key survives the substitution.
+    assert.equal(redactSecrets(SK_PROJ_KEY).includes(SK_PROJ_KEY.slice(-8)), false)
+})
+
+test('masks a hyphenated sk-ant-api03- key in full', () => {
+    assert.equal(redactSecrets(SK_ANT_KEY), '[REDACTED:sk-key]')
+    assert.equal(redactSecrets(SK_ANT_KEY).includes(SK_ANT_KEY.slice(-8)), false)
+})
+
+test('the mask ends at the last key character, never in the following prose', () => {
+    assert.equal(redactSecrets(`${SK_PROJ_KEY}, then`), '[REDACTED:sk-key], then')
+    assert.equal(redactSecrets(`${SK_PROJ_KEY}\nthen`), '[REDACTED:sk-key]\nthen')
+    // The separator run that introduces the next word is given back to the text.
+    assert.equal(redactSecrets(`${SK_ANT_KEY}- more`), '[REDACTED:sk-key]- more')
+    assert.equal(redactSecrets(`${SK_ANT_KEY}__ end`), '[REDACTED:sk-key]__ end')
+})
+
+test('keeps the sk- threshold at 20 body characters across hyphens', () => {
+    const body19 = `${'a'.repeat(10)}-${'b'.repeat(8)}`
+    const body20 = `${'a'.repeat(10)}-${'b'.repeat(9)}`
+    assert.equal(redactSecrets(`sk-${body19}`), `sk-${body19}`)
+    assert.equal(redactSecrets(`sk-${body20}`), '[REDACTED:sk-key]')
+})
+
+test('masks prose that has the shape of a hyphenated key', () => {
+    // The price of crossing separators: `sk-` plus 20+ hyphenated word characters is
+    // indistinguishable from `sk-ant-api03-...`, so this false positive is accepted.
+    assert.equal(redactSecrets('sk-learn-more-about-this-topic-here'), '[REDACTED:sk-key]')
+    // Below the threshold the same kind of prose still survives.
+    assert.equal(redactSecrets('sk-learn-more'), 'sk-learn-more')
+})
+
+test('masks a separators-only sk- run whole instead of trimming to the prefix', () => {
+    assert.equal(redactSecrets(`sk-${'-'.repeat(20)}`), '[REDACTED:sk-key]')
+})
+
+test('is idempotent for hyphenated keys', () => {
+    const once = redactSecrets(`${SK_PROJ_KEY}\n${SK_ANT_KEY}- more\n`)
+    assert.equal(once, '[REDACTED:sk-key]\n[REDACTED:sk-key]- more\n')
+    assert.equal(redactSecrets(once), once)
 })
 
 test('leaves prose that merely mentions AKIA untouched', () => {

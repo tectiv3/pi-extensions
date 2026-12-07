@@ -417,14 +417,28 @@ per turn.
 The corpus contains at least one plaintext API key in a user message (verified). Search returning it
 into context is a plausible accident; reading it on purpose is not a bug. So:
 
-- Index time only, applied to `blocks.text`: mask `sk-[A-Za-z0-9]{20,}`, `gh[pousr]_[A-Za-z0-9]{20,}`,
-  `AKIA[0-9A-Z]{16}`, `xox[abp]-[A-Za-z0-9-]{10,}`, PEM key headers and 64-hex runs as
-  `[REDACTED:<kind>]`.
+- Index time only, applied to `blocks.text`: mask `sk-[A-Za-z0-9_-]{20,}` (trailing `-`/`_` runs are
+  handed back to the text so the mask is key-wide), `gh[pousr]_[A-Za-z0-9]{20,}`, `AKIA[0-9A-Z]{16}`,
+  `xox[abp]-[A-Za-z0-9-]{10,}`, PEM private-key blocks (header through `-----END`, plus a
+  header-only fallback for an unterminated block) and 64+ hex runs as `[REDACTED:<kind>]`.
+- **Amendment (rev 7, measured on the live corpus).** The approved rule was `sk-[A-Za-z0-9]{20,}`,
+  which cannot cross `-`: of 16 occurrences / 10 distinct `sk-` values in the 105 session files, **8
+  occurrences (5 distinct) survived**, four of them completely unmasked — `sk-ant-api03-…` (108),
+  `sk-or-v1-…` (73), a 28-char `sk-` key in an `api_key` map, and prose. That is the exact class of
+  secret this section exists to catch, so the character class was widened and re-measured to 0
+  survivors. Cost, accepted: a prose token of 20+ chars after `sk-` is masked too
+  (`sk-learn-more-about-this-topic-here`), and an alnum suffix joins the match (`<key>-suffix` eats
+  `-suffix`). Both are index-copy-only, bounded, and absent from this corpus; `log_read` still
+  returns the file verbatim.
 - `sessions.path` and the JSONL are untouched. **`log_read` does not redact** — it returns the file
   verbatim, because an explicit read is deliberate.
-- Known limits, documented: `pins.body` is not redacted (a pin can quote a secret), and a secret
-  split across two blocks escapes per-block redaction.
-- Covered by a test with a fixture key.
+- Known limits, documented: `pins.body` is not redacted (a pin can quote a secret), a secret
+  split across two blocks escapes per-block redaction, an AWS *secret* access key (40 base64 chars)
+  has no rule of its own, and the PEM body guard is `(?!-----BEGIN)` rather than a bounded lazy body
+  because the bounded form measured 3.2 s on a 0.8 MB flood of unterminated headers and still missed
+  a 20 KB body; the guard form is 20.5 ms with no body-size limit.
+- Covered by a test with a fixture key. The probe corpus is read-only — no key is ever printed in a
+  report beyond its first 8 characters.
 
 ## 9. Verification
 

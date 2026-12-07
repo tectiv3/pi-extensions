@@ -15,19 +15,21 @@ const TESTDATA = path.join(HERE, '..', 'testdata')
 interface FakePi {
     commands: Map<string, any>
     hooks: Map<string, any>
+    /** Recorded, not rejected: §5.0 is about *whether* anything registers. */
+    tools: Map<string, any>
 }
 
 function fakePi(): FakePi {
     const commands = new Map<string, any>()
     const hooks = new Map<string, any>()
+    const tools = new Map<string, any>()
     return {
         commands,
         hooks,
+        tools,
         registerCommand: (name: string, opts: unknown) => commands.set(name, opts),
         registerShortcut: () => {},
-        registerTool: (tool: { name: string }) => {
-            throw new Error(`unexpected tool registration: ${tool.name}`)
-        },
+        registerTool: (tool: { name: string }) => tools.set(tool.name, tool),
         on: (event: string, handler: unknown) => {
             hooks.set(event, handler)
             return () => {}
@@ -212,6 +214,7 @@ test('an unopenable database registers nothing and warns exactly once from sessi
     logMemory(pi as never)
 
     assert.equal(pi.commands.size, 0, 'a command registered without a database')
+    assert.equal(pi.tools.size, 0, 'a tool registered without a database')
     assert.deepEqual([...pi.hooks.keys()], ['session_start'])
 
     const warn = pi.hooks.get('session_start')
@@ -222,7 +225,8 @@ test('an unopenable database registers nothing and warns exactly once from sessi
     assert.equal(sink.length, 1, 'the warning must not repeat on every session_start')
     assert.equal(sink[0].severity, 'warning')
     assert.match(sink[0].message, /index unavailable/)
-    assert.match(sink[0].message, /no \/log command registered/)
+    // Registration is asserted structurally above: the warning's wording is the
+    // host's business, the fact that nothing registered is the contract (§5.6).
 })
 
 test('a working database stays silent on session_start', async t => {

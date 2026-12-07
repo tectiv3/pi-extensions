@@ -185,6 +185,43 @@ test('a second rebuild is idempotent in content and leaves blocks_fts working', 
     )
 })
 
+test('a rebuild reports progress per file from inside its transaction', t => {
+    const { db } = openTemp(t)
+    const events: string[] = []
+    const counts: Array<[number, number]> = []
+    const result = rebuildIndex(db, FIXTURE, {
+        // Before the lock: the file count is fixed and nothing is written yet.
+        onStart: total => events.push(`start ${total}`),
+        onFile: (done, total) => {
+            // The whole rebuild is one transaction (§5.2), so a per-file counter
+            // must never be a commit boundary.
+            assert.equal(db.isTransaction, true, 'progress fired after the commit')
+            events.push(`file ${done}/${total}`)
+            counts.push([done, total])
+        },
+    })
+
+    assert.deepEqual(events, ['start 4', 'file 1/4', 'file 2/4', 'file 3/4', 'file 4/4'])
+    assert.deepEqual(
+        counts.map(([done]) => done),
+        [1, 2, 3, 4],
+        'progress went backwards'
+    )
+    // `total` is the file count, never the row count.
+    assert.ok(counts.every(([, total]) => total === result.sessions))
+    assert.equal(result.sessions, 4)
+    // The hook saw every file, and the rows it counted are the ones committed.
+    assert.equal(counts.length, result.sessions)
+    assert.equal(blockCount(db), result.blocks)
+})
+
+test('a rebuild fires no hooks when none are given', t => {
+    const { db } = openTemp(t)
+    const result = rebuildIndex(db, FIXTURE)
+    assert.equal(result.sessions, 4)
+    assert.equal(result.blocks, 21)
+})
+
 test('an unreadable corpus root aborts the rebuild and leaves the index untouched', t => {
     const { dir, db } = openTemp(t)
     rebuildIndex(db, FIXTURE)

@@ -18,10 +18,10 @@
  *   immediate` either won the lock or wrote nothing, so the retry is the same
  *   idempotent rebuild from the first file.
  *
- * The row loop below mirrors `rebuild.ts`, which is committed and has no
- * progress seam; both must write the §4 row shape. `rebuild.ts` stays the
- * source of truth for the insert order and the `entries`/`offset`/`tail_hash`
- * cursor.
+ * The row loop is **not** repeated here: `rebuild.ts` owns the §4 row shape and
+ * the `entries`/`offset`/`tail_hash` cursor, and the build drives it through
+ * `rebuildIndex`'s `RebuildHooks` progress seam. This file keeps the worker
+ * connection, the retry, the message protocol and the progress posting.
  *
  * This module is both the worker entry and the main-thread client. The entry
  * block runs only where `parentPort` exists; the client half imports the same
@@ -33,17 +33,9 @@ import * as path from 'node:path'
 import type { MessagePort } from 'node:worker_threads'
 import { parentPort, Worker, workerData } from 'node:worker_threads'
 
-import { parseEntry, type ParsedBlock } from './parse.ts'
-import { IncompleteCorpusError, type RebuildResult } from './rebuild.ts'
-import {
-    completeLines,
-    readBody,
-    scanCorpus,
-    tailHash,
-    type ScanOptions,
-    type SessionRecord,
-} from './scan.ts'
-import { openIndex } from './schema.ts'
+import { rebuildIndex, type RebuildResult } from './rebuild.ts'
+import type { ScanOptions } from './scan.ts'
+import { isBusyError, openIndex } from './schema.ts'
 
 /** §5.7: enough attempts to outlast a multi-file tail pass, not enough to hang. */
 export const BUILD_ATTEMPTS = 3
@@ -201,13 +193,6 @@ export function runBuildInWorker(options: WorkerBuildOptions): Promise<RebuildRe
     })
 }
 
-/** §5.7 and §5.6: one predicate for both thrown errors and reported reasons. */
-export function isBusyError(error: unknown): boolean {
-    const code = (error as { errcode?: unknown } | null | undefined)?.errcode
-    if (code === 5) return true
-    return /database (table )?is locked|SQLITE_BUSY/i.test(reason(error))
-}
-
 /** Node's `DatabaseSync` is synchronous, so the worker sleeps the thread, not a timer. */
 const SLEEP = new Int32Array(new SharedArrayBuffer(4))
 
@@ -268,142 +253,35 @@ function buildWithRetry(
 }
 
 /**
- * Scans first (outside the lock, so the `toplevel` git spawns stay out of it,
- * §5.3), then rebuilds in place in one transaction.
+ * One attempt: open **this thread's** connection, then hand the whole rebuild to
+ * `rebuild.ts` — scan outside the lock, deletes and inserts in one transaction —
+ * and forward its per-file counter as it goes.
  */
 function buildOnce(
     job: BuildJob,
     onProgress: (progress: BuildProgress) => void
 ): RebuildResult {
-    const started = Date.now()
     const options: ScanOptions = {}
     if (job.sessionsRoot !== undefined) options.sessionsRoot = job.sessionsRoot
     if (job.subagentsRoot !== undefined) options.subagentsRoot = job.subagentsRoot
-    const scan = scanCorpus(options)
-    if (scan.errors.length > 0) throw new IncompleteCorpusError(scan.errors)
-
-    const total = scan.sessions.length
-    // Posted before the connection is opened: a retry after a lost lock starts
-    // here again, so the counter restarting at zero *is* the evidence that the
-    // build restarted rather than resumed (§5.7).
-    onProgress({ done: 0, total })
 
     const db = openIndex(job.indexPath)
     try {
         if (job.busyTimeoutMs !== undefined) {
             db.exec(`pragma busy_timeout = ${Math.max(0, Math.floor(job.busyTimeoutMs))}`)
         }
-        const insertSession = db.prepare(INSERT_SESSION)
-        const insertBlock = db.prepare(INSERT_BLOCK)
-        let blocks = 0
-        let done = 0
-        db.exec('begin immediate')
-        try {
-            // Same shape as `rebuild.ts`: the delete trigger keeps `blocks_fts`
-            // honest, and the deletes precede every insert in this transaction.
-            db.exec('delete from blocks')
-            db.exec('delete from sessions')
-            for (const record of scan.sessions) {
-                const rows = fileRows(record)
-                for (const row of rows.rows) {
-                    insertBlock.run(
-                        record.id,
-                        row.seq,
-                        row.blk,
-                        row.entry_id,
-                        row.role,
-                        row.kind,
-                        row.tool,
-                        row.ts,
-                        row.model,
-                        row.text
-                    )
-                }
-                insertSession.run(
-                    record.id,
-                    record.path,
-                    record.corpus,
-                    record.cwd,
-                    record.project,
-                    record.toplevel,
-                    record.name,
-                    record.started,
-                    record.ended,
-                    record.parent,
-                    record.agent,
-                    rows.bytes,
-                    record.mtime,
-                    rows.offset,
-                    rows.entries,
-                    rows.tail,
-                    rows.rows.length
-                )
-                blocks += rows.rows.length
-                done += 1
-                onProgress({ done, total })
-            }
-            db.exec('commit')
-        } catch (error) {
-            try {
-                db.exec('rollback')
-            } catch {}
-            throw error
-        }
-        return {
-            sessions: total,
-            blocks,
-            sections: scan.counts.sections,
-            elapsedMs: Date.now() - started,
-            conflicts: scan.conflicts.length,
-            skipped: scan.skipped.length + scan.counts.skipped,
-        }
+        return rebuildIndex(db, options, {
+            // `done: 0` before the lock is attempted, so a retry after a lost
+            // lock starts the counter at zero again — the counter restarting *is*
+            // the evidence that the build restarted rather than resumed (§5.7).
+            onStart: total => onProgress({ done: 0, total }),
+            onFile: (done, total) => onProgress({ done, total }),
+        })
     } finally {
         try {
             db.close()
         } catch {}
     }
-}
-
-/** Column order is the §4 table's; `rebuild.ts` writes the identical row. */
-const INSERT_SESSION = `
-insert into sessions (
-  id, path, corpus, cwd, project, toplevel, name, started, ended, parent, agent,
-  bytes, mtime, offset, entries, tail_hash, blocks
-) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-`
-
-const INSERT_BLOCK = `
-insert or ignore into blocks (session, seq, blk, entry_id, role, kind, tool, ts, model, text)
-values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-`
-
-interface FileRows {
-    rows: ParsedBlock[]
-    bytes: number
-    offset: number
-    entries: number
-    tail: string
-}
-
-/** `rebuild.ts`'s `readRows`: one buffer for the rows, the cursor and the tail. */
-function fileRows(record: SessionRecord): FileRows {
-    const buf = readBody(record.path)
-    const rows: ParsedBlock[] = []
-    let offset = 0
-    let entries = 0
-    for (const line of completeLines(buf)) {
-        entries += 1
-        offset = line.end + 1
-        if (line.end === line.start) continue
-        let entry: unknown
-        try {
-            entry = JSON.parse(buf.toString('utf8', line.start, line.end))
-        } catch {
-            continue
-        }
-        rows.push(...parseEntry(entry, line.seq).blocks)
-    }
-    return { rows, bytes: buf.length, offset, entries, tail: tailHash(buf, offset) }
 }
 
 // The worker entry: `parentPort` exists only in the spawned thread, so importing

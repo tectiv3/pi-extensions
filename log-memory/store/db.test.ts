@@ -7,7 +7,15 @@ import { DatabaseSync } from 'node:sqlite'
 import test, { type TestContext } from 'node:test'
 import { Worker } from 'node:worker_threads'
 
-import { BUSY_MESSAGE, closeStore, ensureIndex, getDb, indexStatus, openStore } from './db.ts'
+import {
+    BUSY_MESSAGE,
+    closeStore,
+    ensureIndex,
+    getDb,
+    indexStatus,
+    isBusyScanError,
+    openStore,
+} from './db.ts'
 import { openIndex } from './schema.ts'
 import type { WorkerFactory } from './worker.ts'
 
@@ -285,6 +293,24 @@ test('a warm pass that cannot get the write lock returns the busy string', async
     const retried = await ensureIndex({ workerPath: WORKER })
     assert.equal(retried.state, 'ready')
     assert.equal(retried.warm?.changed, 1)
+})
+
+test('a busy scan error is classified by its code, not by its wording', () => {
+    // Tagged where the `errcode` still existed: the code decides, whatever the
+    // text happens to say (§5.7).
+    assert.equal(isBusyScanError({ path: 'p.jsonl', reason: 'locked', code: 'busy' }), true)
+    // Untagged errors from another site still fall back to the message.
+    assert.equal(isBusyScanError({ path: 'p.jsonl', reason: 'database is locked' }), true)
+    assert.equal(
+        isBusyScanError({ path: 'p.jsonl', reason: 'database table is locked' }),
+        true
+    )
+    // Everything else is a plain per-file failure, not a retry.
+    assert.equal(
+        isBusyScanError({ path: 'p.jsonl', reason: 'EACCES: permission denied' }),
+        false
+    )
+    assert.equal(isBusyScanError({ path: 'p.jsonl', reason: 'the file is busy' }), false)
 })
 
 test('a worker that cannot start falls back to the synchronous build', async t => {

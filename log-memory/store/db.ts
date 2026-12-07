@@ -32,11 +32,16 @@ import * as fs from 'node:fs'
 import type { DatabaseSync } from 'node:sqlite'
 
 import { rebuildIndex, type RebuildResult } from './rebuild.ts'
-import { defaultSessionsRoot, defaultSubagentsRoot } from './scan.ts'
-import { defaultIndexPath, openIndex, SCHEMA_VERSION, storeDir } from './schema.ts'
+import { defaultSessionsRoot, defaultSubagentsRoot, type ScanError } from './scan.ts'
+import {
+    defaultIndexPath,
+    isBusyError,
+    openIndex,
+    SCHEMA_VERSION,
+    storeDir,
+} from './schema.ts'
 import { syncCorpus, type CorpusSyncResult } from './tail.ts'
 import {
-    isBusyError,
     runBuildInWorker,
     WorkerUnavailableError,
     type BuildJob,
@@ -46,6 +51,15 @@ import {
 
 /** §5.7: what a caller shows when the write lock did not come free. */
 export const BUSY_MESSAGE = 'index busy, retry'
+
+/**
+ * §5.7: a per-file failure is worth retrying if it was tagged `busy` where it was
+ * caught. The message test stays behind it only for errors that arrive from a
+ * site that does not tag them.
+ */
+export function isBusyScanError(error: ScanError): boolean {
+    return error.code === 'busy' || isBusyError(error.reason)
+}
 
 export type IndexState = 'ready' | 'warming' | 'failed'
 
@@ -298,7 +312,7 @@ function warmPass(db: DatabaseSync, started: number): IndexStatus {
     }
     // A per-file `SQLITE_BUSY` hides in the soft error list; it is the one error
     // the caller is told to retry (§5.7).
-    if (result.errors.some(error => isBusyError(error.reason))) {
+    if (result.errors.some(error => isBusyScanError(error))) {
         return failed(started, BUSY_MESSAGE)
     }
     return {
@@ -357,12 +371,15 @@ async function build(
 
 function syncBuild(db: DatabaseSync, started: number): IndexStatus {
     try {
+        // Built before the status literal: object properties evaluate in order, so
+        // computing `elapsedMs` first reported the build as milliseconds (§5.2).
+        const rebuild = counts(rebuildIndex(db))
         return {
             state: 'ready',
             rebuilt: true,
             elapsedMs: Date.now() - started,
             build: 'sync',
-            rebuild: counts(rebuildIndex(db)),
+            rebuild,
         }
     } catch (error) {
         return failed(started, isBusyError(error) ? BUSY_MESSAGE : reason(error))

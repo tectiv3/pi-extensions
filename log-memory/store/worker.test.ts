@@ -84,6 +84,16 @@ test('the worker builds the corpus and reports monotonic per-file progress', asy
     assert.deepEqual(rowsAt(s.indexPath), { sessions: 4, blocks: 21 })
 })
 
+test('the worker holds no row writer of its own', () => {
+    const source = fs.readFileSync(WORKER, 'utf8')
+    // Exactly one writer of the §4 row shape: the copy reimplemented
+    // `rebuild.ts`'s loop and the two had to stay in step by hand.
+    assert.ok(!/insert\s+(or\s+ignore\s+)?into/i.test(source), 'worker.ts writes rows itself')
+    assert.ok(!/fileRows/.test(source), 'worker.ts still parses files itself')
+    // It drives the rebuild instead.
+    assert.match(source, /rebuildIndex\(db, options,/)
+})
+
 test('the main thread keeps running while the worker builds', async t => {
     const s = scratch(t)
     let ticks = 0

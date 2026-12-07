@@ -83,6 +83,37 @@ test('reopening an existing database keeps its rows', t => {
     assert.equal(second.prepare('pragma user_version').get()?.['user_version'], SCHEMA_VERSION)
 })
 
+test('a second open against a held write lock returns immediately', t => {
+    const dir = tempDir(t)
+    const file = path.join(dir, 'index.db')
+    const first = openIndex(file)
+    t.after(() => {
+        try {
+            first.close()
+        } catch {}
+    })
+    // The schema is current here, which is what a second `pi` finds while another
+    // process is rebuilding (§5.0, §5.5).
+    first.exec('begin immediate')
+    const started = Date.now()
+    const second = openIndex(file)
+    const elapsed = Date.now() - started
+    try {
+        // Usable, not merely returned: registration depends on this very handle.
+        assert.equal(second.prepare('select count(*) as n from blocks').get()?.['n'], 0)
+        assert.equal(
+            second.prepare('pragma user_version').get()?.['user_version'],
+            SCHEMA_VERSION
+        )
+    } finally {
+        second.close()
+        first.exec('rollback')
+    }
+    // The schema-version stamp is a write: running it here waited out the 5000 ms
+    // `busy_timeout` and then threw `SQLITE_BUSY` (measured 5012 ms).
+    assert.ok(elapsed < 1000, `the second open blocked for ${elapsed} ms`)
+})
+
 test('a schema version mismatch resets the derived tables instead of migrating them', t => {
     const dir = tempDir(t)
     const file = path.join(dir, 'index.db')

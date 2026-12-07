@@ -50,9 +50,18 @@ export interface SessionRecord {
     mtime: number
 }
 
+/**
+ * Why an error is worth acting on, where the reason string alone would have to
+ * be pattern-matched. `busy` is the only one a caller currently branches on
+ * (§5.7), and `tail.ts` is where it is set.
+ */
+export type ScanErrorCode = 'busy'
+
 export interface ScanError {
     path: string
     reason: string
+    /** Set where the error is caught or forwarded; absent when unclassified. */
+    code?: ScanErrorCode
 }
 
 /**

@@ -70,18 +70,41 @@ values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 `
 
 /**
+ * The progress seam §5.2's worker needs. Without it the worker carried a second
+ * copy of the row loop, which is one maintenance bug away from writing a
+ * different §4 row shape than this file (§5.2).
+ */
+export interface RebuildHooks {
+    /**
+     * After the scan, before the write lock is taken: the file count is known and
+     * nothing has been written. A retried rebuild reports 0 again here, which is
+     * exactly the evidence that it restarted rather than resumed (§5.7).
+     */
+    onStart?: (total: number) => void
+    /** After each file's blocks and cursor row, still inside the transaction. */
+    onFile?: (done: number, total: number) => void
+}
+
+/**
  * Rebuilds every derived row from the corpus. Idempotent: a second rebuild
  * leaves the same row content (ids advance, because rowids must never be
  * reused, §4) and `blocks_fts` still renders snippets.
  */
-export function rebuildIndex(db: DatabaseSync, options: ScanOptions = {}): RebuildResult {
+export function rebuildIndex(
+    db: DatabaseSync,
+    options: ScanOptions = {},
+    hooks: RebuildHooks = {}
+): RebuildResult {
     const started = Date.now()
     const scan = scanCorpus(options)
     if (scan.errors.length > 0) throw new IncompleteCorpusError(scan.errors)
     const insertSession = db.prepare(INSERT_SESSION)
     const insertBlock = db.prepare(INSERT_BLOCK)
+    const total = scan.sessions.length
     let blocks = 0
+    let done = 0
 
+    hooks.onStart?.(total)
     db.exec('begin immediate')
     try {
         db.exec('delete from blocks')
@@ -126,6 +149,8 @@ export function rebuildIndex(db: DatabaseSync, options: ScanOptions = {}): Rebui
                 rows.length
             )
             blocks += rows.length
+            done += 1
+            hooks.onFile?.(done, total)
         }
         db.exec('commit')
     } catch (error) {
@@ -136,7 +161,7 @@ export function rebuildIndex(db: DatabaseSync, options: ScanOptions = {}): Rebui
     }
 
     return {
-        sessions: scan.sessions.length,
+        sessions: total,
         blocks,
         sections: scan.counts.sections,
         elapsedMs: Date.now() - started,

@@ -31,6 +31,7 @@ import * as path from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
 
 import { parseEntry, type ParsedBlock } from './parse.ts'
+import { isBusyError } from './schema.ts'
 import {
     completeLines,
     gitToplevel,
@@ -317,7 +318,13 @@ export function syncCorpus(db: DatabaseSync, options: ScanOptions = {}): CorpusS
                 skippedFiles.push({ path: entry.path, reason: 'vanished during the pass' })
                 continue
             }
-            errors.push({ path: entry.path, reason: reason(error) })
+            errors.push({
+                path: entry.path,
+                reason: reason(error),
+                // §5.7: tag it here, where the `errcode` still exists. Callers
+                // classify on the code instead of re-deriving it from the text.
+                code: isBusyError(error) ? 'busy' : undefined,
+            })
             skipped += 1
         }
     }

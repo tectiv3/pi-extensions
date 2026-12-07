@@ -142,6 +142,9 @@ export function storeDir(): string {
 /**
  * Creates every §4 object and stamps `PRAGMA user_version`. Idempotent, so the
  * load-time bootstrap (§5.0) and a rebuild can both call it.
+ *
+ * The stamp is a write, so this must only run when the version is not already
+ * current: see `openIndex`.
  */
 export function createSchema(db: DatabaseSync): void {
     db.exec(SCHEMA_SQL)
@@ -152,6 +155,14 @@ export function createSchema(db: DatabaseSync): void {
  * §5.0: creates the directory, opens the database read-write and creates the
  * schema when absent. Synchronous and cheap (milliseconds), which is what makes
  * registration independent of a completed build.
+ *
+ * **A current database is opened without taking the write lock.** The DDL plus
+ * the `pragma user_version` stamp in `createSchema` are both writes, so running
+ * them on every open made a second process — a new `pi` starting while another
+ * one rebuilds, or the build worker's own connection — sit out the whole
+ * `busy_timeout` and then throw `SQLITE_BUSY` (§5.5). Reading `user_version`
+ * first costs nothing and keeps every command a no-op on the current schema,
+ * which is what makes §5.0's registration work under contention.
  */
 export function openIndex(indexPath: string = defaultIndexPath()): DatabaseSync {
     // Without this a genuine first-ever run is exactly the SQLITE_CANTOPEN case
@@ -159,11 +170,17 @@ export function openIndex(indexPath: string = defaultIndexPath()): DatabaseSync 
     fs.mkdirSync(path.dirname(indexPath), { recursive: true })
     const db = new DatabaseSync(indexPath)
     try {
+        // Per-connection state and lock-free when the mode is already WAL, so
+        // these stay ahead of the version check on every open.
         db.exec('pragma journal_mode = WAL')
         db.exec('pragma busy_timeout = 5000')
         const version = readUserVersion(db)
-        if (version !== 0 && version !== SCHEMA_VERSION) db.exec(RESET_SQL)
-        createSchema(db)
+        if (version !== SCHEMA_VERSION) {
+            // 0 is a fresh database; anything else is a schema we do not
+            // recognise and therefore reset rather than migrate (§5.5).
+            if (version !== 0) db.exec(RESET_SQL)
+            createSchema(db)
+        }
         return db
     } catch (error) {
         // Leaving a half-configured handle open would strand the WAL files.
@@ -178,4 +195,16 @@ function readUserVersion(db: DatabaseSync): number {
     const row = db.prepare('pragma user_version').get()
     const value = row?.['user_version']
     return typeof value === 'number' ? value : Number(value ?? 0)
+}
+
+/**
+ * §5.6/§5.7: the one busy predicate, for thrown errors and for reported reason
+ * strings alike. It lives here rather than in `worker.ts` because the warm pass
+ * needs it too, and `tail.ts` must not import the worker entry to get it.
+ */
+export function isBusyError(error: unknown): boolean {
+    const code = (error as { errcode?: unknown } | null | undefined)?.errcode
+    if (code === 5) return true
+    const text = error instanceof Error ? error.message : String(error)
+    return /database (table )?is locked|SQLITE_BUSY/i.test(text)
 }

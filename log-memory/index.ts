@@ -1,5 +1,6 @@
 /**
- * log-memory — §5.0 bootstrap, the lazy cold start, `/log stats` and `/log reindex`.
+ * log-memory — §5.0 bootstrap, the lazy cold start, the four §6 tools and
+ * `/log stats` / `/log reindex`.
  *
  * Registration must not depend on a *completed* build, only on the **open**:
  * §5.2 starts a build from a tool call, so requiring an index before registering
@@ -31,6 +32,7 @@ import {
 } from './store/db.ts'
 import { SCHEMA_VERSION } from './store/schema.ts'
 import { scanCorpus } from './store/scan.ts'
+import { registerLogTools } from './tools/register.ts'
 
 export const LOG_COMMAND = 'log'
 export const LOG_USAGE = 'usage: /log stats | /log reindex'
@@ -41,6 +43,11 @@ export default function logMemory(pi: ExtensionAPI): void {
     const openError = opened.error
 
     if (opened.db !== undefined) {
+        // §6: "Registered only when the DB opens." The tools call `ensureIndex()`
+        // themselves, so a cold (empty or absent) index still registers and builds
+        // from the first tool call — the reason registration cannot wait for a build.
+        registerLogTools(pi)
+
         pi.registerCommand(LOG_COMMAND, {
             description: 'log-memory index: /log stats, /log reindex',
             getArgumentCompletions: prefix =>
@@ -94,10 +101,7 @@ export default function logMemory(pi: ExtensionAPI): void {
         if (openError !== undefined) {
             if (warned) return
             warned = true
-            warn(
-                ctx,
-                `log-memory: index unavailable (${openError}); no /log command registered`
-            )
+            warn(ctx, `log-memory: index unavailable (${openError}); no log tools registered`)
             return
         }
         // §5.2 cold start: fire and forget. Awaiting here would make opening a

@@ -185,16 +185,17 @@ test('a second rebuild is idempotent in content and leaves blocks_fts working', 
     )
 })
 
-test('an incomplete corpus aborts the rebuild and leaves the index untouched', t => {
+test('an unreadable corpus root aborts the rebuild and leaves the index untouched', t => {
     const { dir, db } = openTemp(t)
     rebuildIndex(db, FIXTURE)
     const rows = blockCount(db)
 
     const corpus = path.join(dir, 'sessions')
     fs.cpSync(SESSIONS, corpus, { recursive: true })
-    const locked = path.join(corpus, '--home-user-code-other--')
+    // The root itself is the one failure §5.4 treats as a failed scan: nothing
+    // under it can be listed, so every row would look gone.
     const lockedDirMode = 0o000
-    fs.chmodSync(locked, lockedDirMode)
+    fs.chmodSync(corpus, lockedDirMode)
 
     try {
         assert.throws(
@@ -202,14 +203,59 @@ test('an incomplete corpus aborts the rebuild and leaves the index untouched', t
             (error: unknown) => {
                 assert.ok(error instanceof IncompleteCorpusError)
                 assert.equal(error.errors.length, 1)
+                assert.equal(error.errors[0].path, corpus)
                 return true
             }
         )
         assert.equal(blockCount(db), rows, 'a failed scan deleted the index')
     } finally {
         // Restored here so the shared cleanup can remove the tree.
-        fs.chmodSync(locked, 0o755)
+        fs.chmodSync(corpus, 0o755)
     }
+})
+
+test('a duplicate session id is indexed from the fresher file, not fatal', t => {
+    const { dir, db } = openTemp(t)
+    const corpus = path.join(dir, 'sessions')
+    const project = path.join(corpus, '--home-user-code-demo--')
+    fs.mkdirSync(project, { recursive: true })
+    const id = '01a0000a-0000-7000-8000-00000000a0aa'
+    const older = path.join(project, 'older.jsonl')
+    const newer = path.join(project, 'newer.jsonl')
+    writeSession(older, id, 'the stale copy')
+    writeSession(newer, id, 'the fresh copy')
+    fs.utimesSync(older, new Date(1000), new Date(1000))
+    fs.utimesSync(newer, new Date(2000), new Date(2000))
+
+    const result = rebuildIndex(db, {
+        ...FIXTURE,
+        sessionsRoot: corpus,
+        subagentsRoot: path.join(dir, 'none'),
+    })
+    assert.equal(result.sessions, 1)
+    assert.equal(result.conflicts, 1)
+    assert.equal(result.skipped, 0)
+    assert.equal(Number(scalar(db, 'select count(*) as v from sessions')), 1)
+    assert.equal(scalar(db, 'select path as v from sessions where id = ?', id), newer)
+    assert.match(
+        String(db.prepare('select text from blocks where session = ?').get(id)?.['text']),
+        /fresh copy/
+    )
+})
+
+test('a header-less session file is skipped, and the rest still rebuilds', t => {
+    const { dir, db } = openTemp(t)
+    const corpus = path.join(dir, 'sessions')
+    fs.cpSync(SESSIONS, corpus, { recursive: true })
+    const broken = path.join(corpus, '--home-user-code-other--', 'broken.jsonl')
+    fs.writeFileSync(broken, '{"type":"model_change","id":"m","timestamp":"t"}\n')
+
+    const result = rebuildIndex(db, { ...FIXTURE, sessionsRoot: corpus })
+    assert.equal(result.sessions, 4, 'the other four files must still be indexed')
+    assert.equal(result.blocks, 21)
+    assert.equal(result.conflicts, 0)
+    assert.equal(result.skipped, 1)
+    assert.equal(Number(scalar(db, 'select count(*) as v from sessions')), 4)
 })
 
 test('a rebuild into a database without the schema fails loudly, not silently', t => {
@@ -222,6 +268,27 @@ test('a rebuild into a database without the schema fails loudly, not silently', 
 
 function inode(file: string): number {
     return fs.statSync(file).ino
+}
+
+/** One session file with a header and a single user message. */
+function writeSession(file: string, id: string, text: string): void {
+    const lines = [
+        {
+            type: 'session',
+            version: 3,
+            id,
+            timestamp: '2026-01-02T03:04:05.000Z',
+            cwd: '/home/user/code/demo',
+        },
+        {
+            type: 'message',
+            id: `${id}-m1`,
+            parentId: null,
+            timestamp: '2026-01-02T03:04:06.000Z',
+            message: { role: 'user', content: [{ type: 'text', text }] },
+        },
+    ]
+    fs.writeFileSync(file, lines.map(line => `${JSON.stringify(line)}\n`).join(''))
 }
 
 function snapshotBlocks(db: DatabaseSync): unknown[] {

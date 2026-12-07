@@ -33,13 +33,22 @@ import type { DatabaseSync } from 'node:sqlite'
 import { parseEntry, type ParsedBlock } from './parse.ts'
 import {
     completeLines,
-    scanCorpus,
+    gitToplevel,
+    NO_HEADER_REASON,
+    readBody,
+    recordFromBody,
+    scanPaths,
     tailHash,
+    type PathEntry,
+    type PathScanResult,
+    type ScanError,
     type ScanOptions,
+    type ScanSkip,
+    type SessionConflict,
     type SessionRecord,
 } from './scan.ts'
 
-export type FileSyncStatus = 'appended' | 'unchanged' | 'reindexed' | 'removed'
+export type FileSyncStatus = 'appended' | 'unchanged' | 'reindexed' | 'removed' | 'skipped'
 
 export interface FileSyncResult {
     id: string
@@ -48,13 +57,23 @@ export interface FileSyncResult {
     /** The cursor after this pass. */
     entries: number
     offset: number
+    /** Why a file was skipped; only set with `status: 'skipped'`. */
+    reason?: string
+    /** Set when this file took part in a duplicate-id conflict (§5.4). */
+    conflict?: SessionConflict
 }
 
 export interface CorpusSyncResult {
     files: FileSyncResult[]
     removed: number
-    /** Files the scan could not read this pass — not the same thing as removed (§5.4). */
+    /** Files this pass did not consume — not the same thing as removed (§5.4). */
     skipped: number
+    /** Per-file failures that are not an `ENOENT` race: surfaced, not swallowed (§5.6). */
+    errors: ScanError[]
+    /** Two files, one id: the fresher was indexed, the other is reported. */
+    conflicts: SessionConflict[]
+    /** One entry per file counted in `skipped`, with its reason. */
+    skippedFiles: ScanSkip[]
     elapsedMs: number
 }
 
@@ -80,6 +99,12 @@ update sessions
 
 const SELECT_CURSOR = `
 select id, offset, entries, mtime, tail_hash from sessions where path = ?
+`
+
+/** Column order matches the table, so `storedRecord` reads positionally by name. */
+const SELECT_RECORD = `
+select id, corpus, cwd, project, toplevel, name, started, ended, parent, agent, bytes, mtime
+  from sessions where path = ?
 `
 
 interface StoredCursor {
@@ -151,9 +176,91 @@ function syncRecord(
         // Re-read inside the lock: a rebuild may have committed since the cheap
         // check above, and every parse below must start from *this* cursor.
         const cursor = readCursor(db, record.path)
-        if (cursor === null) return insertNew(db, record, stat, mtime)
-        return advance(db, record, cursor, stat, mtime)
+        if (cursor === null) return insertNew(db, record, mtime)
+        return advance(db, record, cursor, stat.size, mtime)
     })
+}
+
+/**
+ * §5.1/§5.2: the per-file pass over a **stat-only** entry.
+ *
+ * Same decision tree as `syncFile`, with one addition: the record's metadata is
+ * looked up in `sessions` by path instead of being re-derived from the body. That
+ * is what makes a warm pass over an unchanged corpus read nothing at all. Only a
+ * file with no row (or one that must be re-indexed) is opened, and then exactly
+ * once.
+ *
+ * Locking, for callers: the unchanged case takes no transaction and no lock; every
+ * other case is one `begin immediate` with the cursor re-read inside it, and the
+ * body read happens *inside* that lock (as `syncFile` already did), so a big file
+ * can hold the write lock for its read.
+ *
+ * A session file with no header cannot be indexed — it has no id — so it returns
+ * `status: 'skipped'` with a `reason` rather than throwing.
+ */
+export function syncPath(
+    db: DatabaseSync,
+    entry: PathEntry,
+    options: Pick<ScanOptions, 'toplevel'> = {}
+): FileSyncResult {
+    const current = readCursor(db, entry.path)
+    if (current !== null && entry.size === current.offset && entry.mtime === current.mtime) {
+        return unchanged(current)
+    }
+
+    return transaction(db, () => {
+        const cursor = readCursor(db, entry.path)
+        const stored = cursor === null ? null : storedRecord(db, entry.path)
+        if (stored === null) return insertFromPath(db, entry, options)
+        return advance(db, stored, cursor, entry.size, entry.mtime)
+    })
+}
+
+/**
+ * A file with no `sessions` row: the one case where the warm pass must read the
+ * body to learn the id, cwd, project and parent (§5.1's fallback).
+ */
+function insertFromPath(
+    db: DatabaseSync,
+    entry: PathEntry,
+    options: Pick<ScanOptions, 'toplevel'>
+): FileSyncResult {
+    const buffer = readBody(entry.path)
+    const parts = recordFromBody(entry, buffer, {
+        size: buffer.length,
+        mtimeMs: entry.mtime,
+    })
+    if (parts === null) {
+        return {
+            id: '',
+            status: 'skipped',
+            blocksAdded: 0,
+            entries: 0,
+            offset: 0,
+            reason: NO_HEADER_REASON,
+        }
+    }
+    const record = parts.record
+    // The same two resolutions the full scan's `finish` applies, so a file indexed
+    // here cannot disagree with the same file after a rebuild.
+    inheritParent(db, record)
+    record.toplevel =
+        record.cwd.length > 0 ? (options.toplevel ?? gitToplevel)(record.cwd) : null
+
+    const conflict = claimId(db, record)
+    if (conflict !== null && conflict.kept !== record.path) {
+        return {
+            id: record.id,
+            status: 'skipped',
+            blocksAdded: 0,
+            entries: 0,
+            offset: 0,
+            reason: `duplicate session id ${record.id} (kept ${conflict.kept})`,
+            conflict,
+        }
+    }
+    const result = insertRows(db, record, buffer, entry.mtime, 'appended')
+    return conflict === null ? result : { ...result, conflict }
 }
 
 /**
@@ -178,50 +285,70 @@ export function reindexFile(db: DatabaseSync, record: SessionRecord): FileSyncRe
  * really gone. Never calls `rebuildIndex`: a new session file is a tail pass,
  * not a rebuild. `files` carries one result per scanned file plus one `removed`
  * result per deleted session; `removed` is the count of the latter.
+ *
+ * The scan is `scanPaths`, so a warm pass over an unchanged corpus stats every
+ * file and reads none of them (§5.1's ~5 ms budget).
  */
 export function syncCorpus(db: DatabaseSync, options: ScanOptions = {}): CorpusSyncResult {
     const started = Date.now()
-    const scan = scanCorpus(options)
+    const scan = scanPaths(options)
     const files: FileSyncResult[] = []
+    // §5.6: a per-file failure is surfaced in the result, never thrown out of a hook.
+    const errors: ScanError[] = [...scan.errors]
+    const conflicts: SessionConflict[] = []
+    const skippedFiles: ScanSkip[] = [...scan.skipped]
+    // A failed root hides every file under it, which is one un-consumed file set.
+    let skipped = scan.counts.skipped + scan.skipped.length + scan.errors.length
 
-    // §5.4: a file the scan could not open is skipped and counted, never
-    // mistaken for a deletion. `scanCorpus` already counts its own ENOENT races
-    // and zero-line files in `counts.skipped`; its hard errors are skipped files
-    // too, from the pass's point of view.
-    let skipped = scan.counts.skipped + scan.errors.length
-
-    for (const record of scan.sessions) {
+    for (const entry of scan.files) {
         try {
-            // The scan read the file a moment ago, so an ENOENT now is an
-            // append/rotation race, not evidence of deletion (§5.3): skip it and
-            // let the next scan's §5.4 pass decide.
-            files.push(syncRecord(db, record, false))
-        } catch {
-            // §5.6: one unreadable file must not abort the corpus pass. It is
-            // surfaced as a skip rather than thrown out of a hook.
+            const result = syncPath(db, entry, options)
+            files.push(result)
+            if (result.conflict !== undefined) conflicts.push(result.conflict)
+            if (result.status === 'skipped') {
+                skipped += 1
+                skippedFiles.push({ path: entry.path, reason: result.reason ?? 'skipped' })
+            }
+        } catch (error) {
+            // An ENOENT now is an append/rotation race, not evidence of deletion
+            // (§5.3): skip it and let the next pass's §5.4 removal decide.
+            if (isMissing(error)) {
+                skipped += 1
+                skippedFiles.push({ path: entry.path, reason: 'vanished during the pass' })
+                continue
+            }
+            errors.push({ path: entry.path, reason: reason(error) })
             skipped += 1
         }
     }
 
     const removed = removeGone(db, scan, files)
-    return { files, removed, skipped, elapsedMs: Date.now() - started }
+    return {
+        files,
+        removed,
+        skipped,
+        errors,
+        conflicts,
+        skippedFiles,
+        elapsedMs: Date.now() - started,
+    }
 }
 
 function advance(
     db: DatabaseSync,
     record: SessionRecord,
     cursor: StoredCursor,
-    stat: fs.Stats,
+    size: number,
     mtime: number
 ): FileSyncResult {
-    if (stat.size < cursor.offset) return reindexInside(db, record, mtime)
+    if (size < cursor.offset) return reindexInside(db, record, mtime)
     // No growth but the mtime moved: an in-place rewrite we cannot see from the
     // tail, so the whole file is re-read (§5.3). Reaching here with equal size
     // means the mtime check above already failed.
-    if (stat.size === cursor.offset) return reindexInside(db, record, mtime)
+    if (size === cursor.offset) return reindexInside(db, record, mtime)
 
     const start = Math.max(0, cursor.offset - 256)
-    const buffer = readRange(record.path, start, stat.size - start)
+    const buffer = readRange(record.path, start, size - start)
     const base = cursor.offset - start
     // The file shrank between stat and read; the tail hash would cover bytes
     // that no longer exist in the position the cursor assumes.
@@ -233,48 +360,9 @@ function advance(
     return appendTail(db, cursor, buffer, start, mtime)
 }
 
-/**
- * §5.3 new-file path: consume from offset 0 by the same line loop, then insert
- * the cursor row. Deleting by id first keeps `sessions.id` authoritative if the
- * same session id was previously indexed from another path.
- */
-function insertNew(
-    db: DatabaseSync,
-    record: SessionRecord,
-    stat: fs.Stats,
-    mtime: number
-): FileSyncResult {
-    const buffer = fs.readFileSync(record.path)
-    deleteRows(db, record.path, record.id)
-    const parsed = parseComplete(buffer, 0, 0)
-    const added = insertBlocks(db, record.id, parsed.rows)
-    const blocks = countBlocks(db, record.id)
-    db.prepare(INSERT_SESSION).run(
-        record.id,
-        record.path,
-        record.corpus,
-        record.cwd,
-        record.project,
-        record.toplevel,
-        record.name,
-        record.started,
-        record.ended,
-        record.parent,
-        record.agent,
-        buffer.length,
-        mtime,
-        parsed.localOffset,
-        parsed.entries,
-        parsed.tail,
-        blocks
-    )
-    return {
-        id: record.id,
-        status: 'appended',
-        blocksAdded: added,
-        entries: parsed.entries,
-        offset: parsed.localOffset,
-    }
+/** §5.3 new-file path: consume from offset 0 by the same line loop. */
+function insertNew(db: DatabaseSync, record: SessionRecord, mtime: number): FileSyncResult {
+    return insertRows(db, record, readBody(record.path), mtime, 'appended')
 }
 
 function appendTail(
@@ -317,7 +405,17 @@ function reindexInside(
     record: SessionRecord,
     mtime: number
 ): FileSyncResult {
-    const buffer = fs.readFileSync(record.path)
+    return insertRows(db, record, readBody(record.path), mtime, 'reindexed')
+}
+
+/** The one insert path: both a brand-new file and a whole-file re-index write here. */
+function insertRows(
+    db: DatabaseSync,
+    record: SessionRecord,
+    buffer: Buffer,
+    mtime: number,
+    status: 'appended' | 'reindexed'
+): FileSyncResult {
     deleteRows(db, record.path, record.id)
     const parsed = parseComplete(buffer, 0, 0)
     const added = insertBlocks(db, record.id, parsed.rows)
@@ -343,7 +441,7 @@ function reindexInside(
     )
     return {
         id: record.id,
-        status: 'reindexed',
+        status,
         blocksAdded: added,
         entries: parsed.entries,
         offset: parsed.localOffset,
@@ -383,23 +481,17 @@ function parseComplete(buffer: Buffer, base: number, seqStart: number): ParsedTa
 }
 
 /** §5.4 gone-removal. Returns the number of rows deleted. */
-function removeGone(
-    db: DatabaseSync,
-    scan: ReturnType<typeof scanCorpus>,
-    files: FileSyncResult[]
-): number {
+function removeGone(db: DatabaseSync, scan: PathScanResult, files: FileSyncResult[]): number {
+    const roots = scan.roots.map(root => root.path)
     // A root that could not be listed makes every row under it look gone. §5.4:
     // skip removal entirely rather than treat "errors" as "nothing is there".
-    const rootFailed = scan.errors.some(error =>
-        scan.roots.some(root => root.path === error.path)
-    )
+    const rootFailed = scan.errors.some(error => roots.some(root => root === error.path))
     if (rootFailed) return 0
 
-    const roots = scan.roots.map(root => root.path)
-    const seen = new Set(scan.sessions.map(record => record.path))
+    const seen = new Set(scan.files.map(entry => entry.path))
     // Rows under an unreadable directory are protected too; without that, a
     // nested permission error would still delete the files it hid.
-    const protectedPaths = scan.errors.map(error => error.path)
+    const protectedPaths = [...scan.errors, ...scan.skipped].map(error => error.path)
     let removed = 0
 
     for (const row of db.prepare('select id, path from sessions').all()) {
@@ -490,6 +582,58 @@ function unchanged(cursor: StoredCursor): FileSyncResult {
     }
 }
 
+/**
+ * The stored metadata of an indexed file, by path. This is why a warm pass can
+ * append without re-deriving anything from the body: the row is the derivation,
+ * and it is only refreshed when the file is re-indexed.
+ */
+function storedRecord(db: DatabaseSync, filePath: string): SessionRecord | null {
+    const row = db.prepare(SELECT_RECORD).get(filePath)
+    if (row === undefined) return null
+    return {
+        id: String(row['id']),
+        path: filePath,
+        corpus: String(row['corpus']) === 'subagent' ? 'subagent' : 'session',
+        cwd: String(row['cwd'] ?? ''),
+        project: String(row['project'] ?? ''),
+        toplevel: typeof row['toplevel'] === 'string' ? row['toplevel'] : null,
+        name: typeof row['name'] === 'string' ? row['name'] : null,
+        started: typeof row['started'] === 'string' ? row['started'] : null,
+        ended: typeof row['ended'] === 'string' ? row['ended'] : null,
+        parent: typeof row['parent'] === 'string' ? row['parent'] : null,
+        agent: typeof row['agent'] === 'string' ? row['agent'] : null,
+        bytes: numberOf(row['bytes']),
+        mtime: numberOf(row['mtime']),
+    }
+}
+
+/**
+ * §5.4's duplicate-id policy, on the per-file path. Two files, one id: keep the
+ * fresher regardless of which pass saw it first, and report the pair.
+ */
+function claimId(db: DatabaseSync, record: SessionRecord): SessionConflict | null {
+    const row = db.prepare('select path, mtime from sessions where id = ?').get(record.id)
+    if (row === undefined) return null
+    const kept = String(row['path'])
+    if (kept === record.path) return null
+    return record.mtime > numberOf(row['mtime'])
+        ? { id: record.id, kept: record.path, dropped: kept }
+        : { id: record.id, kept, dropped: record.path }
+}
+
+/**
+ * §4/§11: a subagent inherits its parent's cwd and project, which is why some
+ * subagents are visible from the shared root. `finish` does this for the full
+ * scan; a file indexed on its own must resolve it the same way.
+ */
+function inheritParent(db: DatabaseSync, record: SessionRecord): void {
+    if (record.corpus !== 'subagent' || record.parent === null) return
+    const row = db.prepare('select cwd, project from sessions where id = ?').get(record.parent)
+    if (row === undefined) return
+    record.cwd = String(row['cwd'] ?? '')
+    record.project = String(row['project'] ?? '')
+}
+
 /** Reads `[start, start+length)` with a bounded loop; a short read is truncated. */
 function readRange(file: string, start: number, length: number): Buffer {
     if (length <= 0) return Buffer.alloc(0)
@@ -530,6 +674,10 @@ function isUnder(target: string, prefix: string): boolean {
 
 function isMissing(error: unknown): boolean {
     return (error as NodeJS.ErrnoException | null)?.code === 'ENOENT'
+}
+
+function reason(error: unknown): string {
+    return error instanceof Error ? error.message : String(error)
 }
 
 function numberOf(value: unknown): number {

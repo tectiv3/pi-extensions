@@ -58,9 +58,16 @@ export default function logMemory(pi: ExtensionAPI): void {
                     }
                     if (verb === 'reindex') {
                         const result = rebuildIndex(handle)
+                        const notes = [
+                            result.conflicts > 0 ? `${result.conflicts} id conflicts` : '',
+                            result.skipped > 0 ? `${result.skipped} skipped` : '',
+                        ].filter(part => part.length > 0)
                         report(
                             ctx,
-                            `log-memory: reindexed ${result.sessions} sessions, ${result.blocks} blocks in ${result.elapsedMs} ms`
+                            `log-memory: reindexed ${result.sessions} sessions, ${result.blocks} blocks in ${result.elapsedMs} ms` +
+                                (notes.length > 0
+                                    ? ` (${notes.join(', ')}; /log stats shows which)`
+                                    : '')
                         )
                         return
                     }
@@ -134,10 +141,24 @@ function statsText(db: DatabaseSync): string {
     if (missing.length > 0) {
         lines.push(`corpus roots not present: ${missing.map(root => root.path).join(', ')}`)
     }
+    // §5.4's soft failures: reported, never fatal, so the counts above are read as
+    // "what was indexed", not "what exists".
+    if (scan.conflicts.length > 0) {
+        lines.push(`session id conflicts: ${scan.conflicts.length}`)
+        for (const conflict of scan.conflicts) {
+            lines.push(`  ${conflict.id}: kept ${conflict.kept}, dropped ${conflict.dropped}`)
+        }
+    }
+    if (scan.skipped.length > 0) {
+        lines.push(`skipped files: ${scan.skipped.length}`)
+        for (const skip of scan.skipped) {
+            lines.push(`  ${skip.path}: ${skip.reason}`)
+        }
+    }
     if (scan.errors.length > 0) {
         const first = scan.errors[0]
         lines.push(
-            `corpus scan errors: ${scan.errors.length} (first: ${first.path}: ${first.reason})`
+            `corpus scan errors: ${scan.errors.length} (fatal; first: ${first.path}: ${first.reason})`
         )
     }
     return lines.join('\n')

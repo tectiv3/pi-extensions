@@ -1,22 +1,25 @@
 /**
  * §5 — the corpus scan: which files exist, and what a `sessions` row needs.
  *
- * Two rules shape this file:
+ * Three rules shape this file:
  *
  * - **Corpus roots are configuration, not the live session dir** (§5). They
  *   default to `~/.pi/agent/sessions` and `~/.pi/agent/subagents` and are
  *   overridable through `LOGMEM_SESSIONS_DIR` / `LOGMEM_SUBAGENTS_DIR` so the
  *   §9 eval's throwaway sessions never enter the corpus.
- * - **A failed scan is not an empty one** (§8.1, §5.4). Every failure that makes
- *   the corpus incomplete is returned in `errors`; an empty `sessions` array
- *   with a non-empty `errors` array is a broken scan, and `store/rebuild.ts`
- *   refuses to delete anything on the strength of it.
+ * - **A failed scan is not an empty one** (§5.4). `errors` is reserved for the one
+ *   genuinely fatal case — a configured root that cannot be stat'd or listed — and
+ *   `store/rebuild.ts` refuses to delete anything on the strength of it.
+ * - **A data anomaly is not a failed scan.** A duplicate id, a header-less file and
+ *   an unreadable file or nested directory are reported in `conflicts`/`skipped`
+ *   and the rest of the corpus is still indexed; one bad file must not make every
+ *   tool unavailable.
  *
- * The scan reads each file completely, but parses only the lines it needs
- * (header, `session_info`, system messages), because the entry text matters to
- * `store/rebuild.ts` and nothing here: measured 255 ms for the 51 MB, 105-file
- * corpus. Line iteration is shared with the rebuild so `seq`, `entries` and
- * `offset` cannot drift apart.
+ * Two passes over the same walk exist on purpose: `scanCorpus` reads each file
+ * completely (but parses only the lines it needs — header, `session_info`, system
+ * messages) because a cold build needs that metadata, and `scanPaths` stops at
+ * `stat` because a warm pass only needs the signature. Line iteration is shared
+ * with the rebuild so `seq`, `entries` and `offset` cannot drift apart.
  */
 
 import { spawnSync } from 'node:child_process'
@@ -52,6 +55,27 @@ export interface ScanError {
     reason: string
 }
 
+/**
+ * Two files carrying one session id. §5.4's policy is to keep the fresher file,
+ * index it and report the pair rather than refuse to build the index.
+ */
+export interface SessionConflict {
+    id: string
+    /** Path whose rows are in the index. */
+    kept: string
+    /** Path whose rows were dropped, and which a later pass will not re-add. */
+    dropped: string
+}
+
+/** A per-file anomaly that leaves the index buildable (§5.4, §5.6). */
+export interface ScanSkip {
+    path: string
+    reason: string
+}
+
+/** One wording for a header-less session file, shared with the tail pass's skip result. */
+export const NO_HEADER_REASON = 'no session header (first line is not {"type":"session"})'
+
 export interface ScanCounts {
     /** `<runId>.meta` with no `<runId>.jsonl` — normal, counted, not an error (§5). */
     metaWithoutJsonl: number
@@ -59,7 +83,10 @@ export interface ScanCounts {
     asyncWithoutJsonl: number
     /** System messages carrying a non-empty `sections` map; ~64 on the live corpus (§7). */
     sections: number
-    /** Files with no complete line yet: skipped, not an error (a session being created). */
+    /**
+     * Files this pass could not consume: no complete line yet (a session being
+     * created), vanished mid-walk, or unreadable. Never an error (§5.4).
+     */
     skipped: number
 }
 
@@ -71,8 +98,16 @@ export interface ScanRoot {
 
 export interface ScanResult {
     sessions: SessionRecord[]
-    /** Non-empty means the corpus is incomplete; callers must not treat it as empty. */
+    /**
+     * **Fatal, root-level errors only**: a configured root could not be stat'd or
+     * listed. Non-empty means the corpus is incomplete; callers must not treat it
+     * as empty and must not build an index from it.
+     */
     errors: ScanError[]
+    /** Duplicate session ids: the fresher file was kept, the other was dropped. */
+    conflicts: SessionConflict[]
+    /** Per-file anomalies (no header, unreadable file or nested directory). */
+    skipped: ScanSkip[]
     counts: ScanCounts
     roots: ScanRoot[]
 }
@@ -82,6 +117,27 @@ export interface ScanOptions {
     subagentsRoot?: string
     /** Injectable so the derivation is testable without a real repository. */
     toplevel?: (cwd: string) => string | null
+}
+
+/** One corpus file as the `stat`-only pass sees it (§5.1's signature). */
+export interface PathEntry {
+    path: string
+    /** The configured corpus root this file was found under. */
+    root: string
+    corpus: Corpus
+    size: number
+    mtime: number
+}
+
+/** `scanPaths`'s result: the file set and its signature, with nothing derived from a body. */
+export interface PathScanResult {
+    files: PathEntry[]
+    /** Fatal, root-level only (see `ScanResult.errors`). */
+    errors: ScanError[]
+    /** Files that vanished between the walk and the stat, or could not be stat'd. */
+    skipped: ScanSkip[]
+    counts: ScanCounts
+    roots: ScanRoot[]
 }
 
 /** §5's roots, deliberately independent of `ctx.sessionManager.getSessionDir()`. */
@@ -157,8 +213,28 @@ const TIMESTAMP_HEAD = 512
  * line) are JSON-parsed; the rest are only searched for the two needles.
  */
 export function readSessionFile(filePath: string): FileScan {
-    const buf = fs.readFileSync(filePath)
-    const info = fs.statSync(filePath)
+    return scanBody(readBody(filePath), fs.statSync(filePath))
+}
+
+let bodyReads = 0
+
+/** §5.1's budget, measurable: every full-file body read in the warm path counts. */
+export function bodyReadCount(): number {
+    return bodyReads
+}
+
+export function resetBodyReadCount(): void {
+    bodyReads = 0
+}
+
+/** The only way a corpus file body is opened, so `bodyReadCount` cannot undercount. */
+export function readBody(file: string): Buffer {
+    bodyReads += 1
+    return fs.readFileSync(file)
+}
+
+/** The body-derivable part of a `sessions` record, from a buffer already in hand. */
+export function scanBody(buf: Buffer, info: { size: number; mtimeMs: number }): FileScan {
     let header: Record<string, unknown> | null = null
     let name: string | null = null
     let ended: string | null = null
@@ -227,78 +303,180 @@ export function scanCorpus(options: ScanOptions = {}): ScanResult {
     const subagentsRoot = path.resolve(options.subagentsRoot ?? defaultSubagentsRoot())
     const resolveToplevel = memoise(options.toplevel ?? gitToplevel)
     const errors: ScanError[] = []
-    const counts: ScanCounts = {
-        metaWithoutJsonl: 0,
-        asyncWithoutJsonl: 0,
-        sections: 0,
-        skipped: 0,
-    }
+    const conflicts: SessionConflict[] = []
+    const skipped: ScanSkip[] = []
+    const counts = blankCounts()
     const roots: ScanRoot[] = []
 
-    const sessionFiles = collectRoot(sessionsRoot, 'session', roots, errors)
-    const subagentFiles = collectRoot(subagentsRoot, 'subagent', roots, errors)
+    const sessionFiles = collectRoot(sessionsRoot, 'session', roots, errors, skipped)
+    const subagentFiles = collectRoot(subagentsRoot, 'subagent', roots, errors, skipped)
 
     const records: SessionRecord[] = []
     // A fork records its parent as a *path*; ids are what `parent` means, so the
     // path is resolved in a second pass once every id is known.
-    const forkParents: Array<{ record: SessionRecord; parentSession: string | null }> = []
+    const forkParents: RecordParts[] = []
 
     for (const file of sessionFiles?.jsonl ?? []) {
-        const scan = readFile(file, counts, errors)
+        const scan = readFile(file, counts, skipped)
         if (scan === null) continue
-        const header = scan.header
-        if (header === null) {
-            errors.push({
-                path: file,
-                reason: 'no session header (first line is not {"type":"session"})',
-            })
-            continue
-        }
-        const cwd = typeof header.cwd === 'string' ? header.cwd : ''
-        const record: SessionRecord = {
-            id: headerId(header) ?? idFromFileStem(file),
-            path: file,
-            corpus: 'session',
-            cwd,
-            project: projectFromDir(sessionsRoot, file) ?? encodeProject(cwd),
-            toplevel: null,
-            name: scan.name,
-            started: typeof header.timestamp === 'string' ? header.timestamp : null,
-            ended: scan.ended,
-            parent: null,
-            agent: null,
-            bytes: scan.bytes,
-            mtime: scan.mtime,
-        }
-        records.push(record)
-        forkParents.push({
-            record,
-            parentSession:
-                typeof header.parentSession === 'string' ? header.parentSession : null,
-        })
+        const parts = buildRecord(
+            { path: file, root: sessionsRoot, corpus: 'session' },
+            scan,
+            null,
+            skipped
+        )
+        if (parts === null) continue
+        records.push(parts.record)
+        forkParents.push(parts)
     }
 
     for (const file of subagentFiles?.jsonl ?? []) {
-        const scan = readFile(file, counts, errors)
+        const scan = readFile(file, counts, skipped)
         if (scan === null) continue
-        const async = asyncDirOf(file)
-        const meta =
-            async === null ? readMeta(file, subagentFiles?.meta ?? new Set(), errors) : null
-        // §5's other join. Every `.async` dir on this box lacks a `status.json`, so the
-        // read is best-effort and contributes an id fallback only: the transcript header
-        // already carries cwd/project, and no parent id is recorded here at all.
-        const status = async === null ? null : readJson(path.join(async, 'status.json'))
-        const header = scan.header
-        const cwd = typeof header?.cwd === 'string' ? header.cwd : ''
-        const record: SessionRecord = {
+        const parts = buildRecord(
+            { path: file, root: subagentsRoot, corpus: 'subagent' },
+            scan,
+            subagentFiles?.meta ?? null,
+            skipped
+        )
+        if (parts === null) continue
+        records.push(parts.record)
+    }
+
+    countOrphans(subagentFiles, counts)
+
+    return {
+        sessions: finish(records, forkParents, resolveToplevel, conflicts),
+        errors,
+        conflicts,
+        skipped,
+        counts,
+        roots,
+    }
+}
+
+/**
+ * §5.1's signature pass: the same walk as `scanCorpus`, `stat` only. No body is
+ * opened and no header is parsed, because the metadata a body read would derive
+ * is what the `sessions` row already holds — re-deriving it is the 300 ms warm
+ * pass this exists to remove.
+ *
+ * `options.toplevel` is deliberately unused: it is a per-record derivation, and
+ * this pass derives no records. `counts.sections` is likewise always 0 here — §7's
+ * tripwire is a body fact and only `scanCorpus` can count it.
+ */
+export function scanPaths(options: ScanOptions = {}): PathScanResult {
+    const sessionsRoot = path.resolve(options.sessionsRoot ?? defaultSessionsRoot())
+    const subagentsRoot = path.resolve(options.subagentsRoot ?? defaultSubagentsRoot())
+    const errors: ScanError[] = []
+    const skipped: ScanSkip[] = []
+    const counts = blankCounts()
+    const roots: ScanRoot[] = []
+    const files: PathEntry[] = []
+
+    const collect = (root: string, corpus: Corpus): CollectedFiles | null => {
+        const found = collectRoot(root, corpus, roots, errors, skipped)
+        for (const file of found?.jsonl ?? []) {
+            const entry = statEntry(file, root, corpus, skipped)
+            // A file listed a moment ago and gone now is an append/rotation race
+            // (`readFile`'s ENOENT rule), not an error worth reporting.
+            if (entry === null) counts.skipped += 1
+            else files.push(entry)
+        }
+        return found
+    }
+
+    collect(sessionsRoot, 'session')
+    const subagentFiles = collect(subagentsRoot, 'subagent')
+    // §5's orphans are counted from the file set alone, so the stat pass counts
+    // them exactly as the full scan does.
+    countOrphans(subagentFiles, counts)
+
+    return { files, errors, skipped, counts, roots }
+}
+
+/** The record plus the fork parent path that `finish` resolves once every id is known. */
+interface RecordParts {
+    record: SessionRecord
+    /** A fork's `parentSession` path, resolved to an id by `finish`. */
+    parentSession: string | null
+}
+
+interface CorpusFile {
+    path: string
+    root: string
+    corpus: Corpus
+}
+
+/**
+ * Derives one `sessions` record from a body that has already been read. Shared by
+ * the full scan and the per-file fallback in `tail.ts`, so a file indexed by the
+ * warm pass cannot disagree with the same file after a rebuild.
+ *
+ * Returns `null` for a session file with no header: it has no id, so it is a
+ * per-file anomaly the caller reports as skipped, not a failed scan (§5.4).
+ */
+export function recordFromBody(
+    file: CorpusFile,
+    buf: Buffer,
+    info: { size: number; mtimeMs: number },
+    metas: Set<string> | null = null
+): RecordParts | null {
+    return buildRecord(file, scanBody(buf, info), metas, [])
+}
+
+function buildRecord(
+    file: CorpusFile,
+    scan: FileScan,
+    metas: Set<string> | null,
+    skipped: ScanSkip[]
+): RecordParts | null {
+    const header = scan.header
+
+    if (file.corpus === 'session') {
+        if (header === null) {
+            skipped.push({ path: file.path, reason: NO_HEADER_REASON })
+            return null
+        }
+        const cwd = typeof header.cwd === 'string' ? header.cwd : ''
+        return {
+            record: {
+                id: headerId(header) ?? idFromFileStem(file.path),
+                path: file.path,
+                corpus: 'session',
+                cwd,
+                project: projectFromDir(file.root, file.path) ?? encodeProject(cwd),
+                toplevel: null,
+                name: scan.name,
+                started: typeof header.timestamp === 'string' ? header.timestamp : null,
+                ended: scan.ended,
+                parent: null,
+                agent: null,
+                bytes: scan.bytes,
+                mtime: scan.mtime,
+            },
+            parentSession:
+                typeof header.parentSession === 'string' ? header.parentSession : null,
+        }
+    }
+
+    const async = asyncDirOf(file.path)
+    const meta = async === null ? readMeta(file.path, metas, skipped) : null
+    // §5's other join. Every `.async` dir on this box lacks a `status.json`, so the
+    // read is best-effort and contributes an id fallback only: the transcript header
+    // already carries cwd/project, and no parent id is recorded here at all.
+    const status = async === null ? null : readJson(path.join(async, 'status.json'))
+    const cwd = typeof header?.cwd === 'string' ? header.cwd : ''
+    return {
+        record: {
             // §5: the header id comes from `.meta.sessionHeaderId` when present,
             // else the file's own first line. The filename stem is wrong on all 8.
             id:
                 stringOrNull(meta?.sessionHeaderId) ??
                 headerId(header) ??
                 stringOrNull(status?.runId) ??
-                idFromFileStem(file),
-            path: file,
+                idFromFileStem(file.path),
+            path: file.path,
             corpus: 'subagent',
             cwd,
             project: encodeProject(cwd),
@@ -315,26 +493,17 @@ export function scanCorpus(options: ScanOptions = {}): ScanResult {
             agent: async === null ? stringOrNull(meta?.agent) : null,
             bytes: scan.bytes,
             mtime: scan.mtime,
-        }
-        records.push(record)
-    }
-
-    countOrphans(subagentFiles, counts)
-
-    return {
-        sessions: finish(records, forkParents, resolveToplevel, errors),
-        errors,
-        counts,
-        roots,
+        },
+        parentSession: null,
     }
 }
 
 /** Resolution pass: parent links, inherited cwd/project, git toplevel, dedup. */
 function finish(
     records: SessionRecord[],
-    forkParents: Array<{ record: SessionRecord; parentSession: string | null }>,
+    forkParents: RecordParts[],
     resolveToplevel: (cwd: string) => string | null,
-    errors: ScanError[]
+    conflicts: SessionConflict[]
 ): SessionRecord[] {
     const byId = new Map<string, SessionRecord>()
     const byPath = new Map<string, string>()
@@ -343,12 +512,12 @@ function finish(
         const previous = byId.get(record.id)
         if (previous !== undefined) {
             // Two files, one id: keep the newer one and surface the conflict. A
-            // silent pick would make `/log` answer from a stale copy forever.
-            errors.push({
-                path: record.path,
-                reason: `duplicate session id ${record.id} (also ${previous.path})`,
-            })
-            if (record.mtime > previous.mtime) {
+            // silent pick would make `/log` answer from a stale copy forever, and
+            // refusing to build at all (§5.4) makes every tool unavailable.
+            const keep = record.mtime > previous.mtime ? record : previous
+            const drop = keep === record ? previous : record
+            conflicts.push({ id: record.id, kept: keep.path, dropped: drop.path })
+            if (keep === record) {
                 unique[unique.indexOf(previous)] = record
                 byId.set(record.id, record)
                 byPath.set(record.path, record.id)
@@ -388,12 +557,13 @@ interface CollectedFiles {
     async: string[]
 }
 
-/** Walks one corpus root; a missing root is normal, an unreadable one is an error. */
+/** Walks one corpus root; a missing root is normal, an unreadable one is fatal. */
 function collectRoot(
     root: string,
     corpus: Corpus,
     roots: ScanRoot[],
-    errors: ScanError[]
+    errors: ScanError[],
+    skipped: ScanSkip[]
 ): CollectedFiles | null {
     const found: CollectedFiles = { jsonl: [], meta: new Set(), async: [] }
     let present = true
@@ -407,25 +577,35 @@ function collectRoot(
     }
     roots.push({ path: root, corpus, present })
     if (!present) return null
-    walk(root, found, errors)
+    walk(root, found, errors, skipped, true)
     return found
 }
 
-function walk(dir: string, found: CollectedFiles, errors: ScanError[]): void {
+function walk(
+    dir: string,
+    found: CollectedFiles,
+    errors: ScanError[],
+    skipped: ScanSkip[],
+    isRoot: boolean
+): void {
     let entries: fs.Dirent[]
     try {
         entries = fs.readdirSync(dir, { withFileTypes: true })
     } catch (error) {
-        // An unreadable directory silently drops its files; §8.1's invariant says
-        // that must be visible, not inferred from a smaller count.
-        errors.push({ path: dir, reason: reason(error) })
+        // A directory that cannot be listed hides its files. On a **nested**
+        // directory that is a per-file anomaly and the rest of the corpus is still
+        // indexable; on the root itself nothing under it can be trusted, so it
+        // stays fatal (§5.4: a failed scan is not an empty one).
+        const record = { path: dir, reason: reason(error) }
+        if (isRoot) errors.push(record)
+        else skipped.push(record)
         return
     }
     for (const entry of entries) {
         const target = path.join(dir, entry.name)
         if (entry.isDirectory()) {
             if (entry.name.endsWith('.async')) found.async.push(target)
-            walk(target, found, errors)
+            walk(target, found, errors, skipped, false)
         } else if (entry.isFile()) {
             if (entry.name.endsWith('.jsonl')) found.jsonl.push(target)
             else if (entry.name.endsWith('.meta')) found.meta.add(target)
@@ -433,7 +613,24 @@ function walk(dir: string, found: CollectedFiles, errors: ScanError[]): void {
     }
 }
 
-function readFile(file: string, counts: ScanCounts, errors: ScanError[]): FileScan | null {
+/** One `stat` per jsonl, nothing else — the whole point of the warm pass. */
+function statEntry(
+    file: string,
+    root: string,
+    corpus: Corpus,
+    skipped: ScanSkip[]
+): PathEntry | null {
+    try {
+        const info = fs.statSync(file)
+        return { path: file, root, corpus, size: info.size, mtime: Math.floor(info.mtimeMs) }
+    } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null
+        skipped.push({ path: file, reason: reason(error) })
+        return null
+    }
+}
+
+function readFile(file: string, counts: ScanCounts, skipped: ScanSkip[]): FileScan | null {
     try {
         const scan = readSessionFile(file)
         counts.sections += scan.sections
@@ -449,9 +646,16 @@ function readFile(file: string, counts: ScanCounts, errors: ScanError[]): FileSc
             counts.skipped += 1
             return null
         }
-        errors.push({ path: file, reason: reason(error) })
+        // §5.4: an unreadable file is a per-file anomaly. It must be visible, but
+        // it must not make the whole index unbuildable.
+        counts.skipped += 1
+        skipped.push({ path: file, reason: reason(error) })
         return null
     }
+}
+
+function blankCounts(): ScanCounts {
+    return { metaWithoutJsonl: 0, asyncWithoutJsonl: 0, sections: 0, skipped: 0 }
 }
 
 function countOrphans(found: CollectedFiles | null, counts: ScanCounts): void {
@@ -474,16 +678,17 @@ function asyncDirOf(file: string): string | null {
 
 function readMeta(
     file: string,
-    metas: Set<string>,
-    errors: ScanError[]
+    metas: Set<string> | null,
+    skipped: ScanSkip[]
 ): Record<string, unknown> | null {
     const stem = file.slice(0, -'.jsonl'.length)
     const metaPath = `${stem}.meta`
     // A `.meta` without a `.jsonl` is normal (§5); the reverse is what we read.
-    if (!metas.has(metaPath)) return null
+    // `metas` is the set the walk collected; the warm pass has no walk to consult.
+    if (metas === null ? !fs.existsSync(metaPath) : !metas.has(metaPath)) return null
     const parsed = readJson(metaPath)
     if (parsed === null) {
-        errors.push({ path: metaPath, reason: 'unreadable subagent metadata' })
+        skipped.push({ path: metaPath, reason: 'unreadable subagent metadata' })
     }
     return parsed
 }

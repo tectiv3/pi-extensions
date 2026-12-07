@@ -132,7 +132,27 @@ test('a failing reindex reports an error string and throws nothing', async t => 
     const pi = fakePi()
     logMemory(pi as never)
     const sink: Array<{ message: string; severity: string }> = []
-    // A copy of the corpus inside the scratch dir, with one unreadable project dir.
+    // A copy of the corpus inside the scratch dir, with the root itself unreadable:
+    // the only scan failure §5.4 still treats as fatal.
+    const corpus = path.join(scratch, 'locked-corpus')
+    fs.cpSync(path.join(TESTDATA, 'sessions'), corpus, { recursive: true })
+    process.env.LOGMEM_SESSIONS_DIR = corpus
+    fs.chmodSync(corpus, 0o000)
+    try {
+        await pi.commands.get('log').handler('reindex', fakeCtx(sink))
+    } finally {
+        fs.chmodSync(corpus, 0o755)
+    }
+    assert.equal(sink.length, 1)
+    assert.equal(sink[0].severity, 'warning')
+    assert.match(sink[0].message, /\/log reindex failed: corpus scan incomplete/)
+})
+
+test('a nested unreadable directory no longer fails the whole reindex', async t => {
+    const scratch = useScratch(t)
+    const pi = fakePi()
+    logMemory(pi as never)
+    const sink: Array<{ message: string; severity: string }> = []
     const corpus = path.join(scratch, 'locked-corpus')
     fs.cpSync(path.join(TESTDATA, 'sessions'), corpus, { recursive: true })
     process.env.LOGMEM_SESSIONS_DIR = corpus
@@ -140,12 +160,48 @@ test('a failing reindex reports an error string and throws nothing', async t => 
     fs.chmodSync(locked, 0o000)
     try {
         await pi.commands.get('log').handler('reindex', fakeCtx(sink))
+        await pi.commands.get('log').handler('stats', fakeCtx(sink))
     } finally {
         fs.chmodSync(locked, 0o755)
     }
-    assert.equal(sink.length, 1)
-    assert.equal(sink[0].severity, 'warning')
-    assert.match(sink[0].message, /\/log reindex failed: corpus scan incomplete/)
+    assert.equal(sink.length, 2)
+    assert.equal(sink[0].severity, 'info')
+    assert.match(sink[0].message, /reindexed 3 sessions/)
+    assert.match(sink[0].message, /1 skipped/)
+
+    const stats = sink.at(-1)?.message ?? ''
+    assert.match(stats, /skipped files: 1/)
+    assert.match(stats, /home-user-code-other--: .*EACCES|permission denied/i)
+})
+
+test('/log stats lists each id conflict and each skipped file with a reason', async t => {
+    const scratch = useScratch(t)
+    const pi = fakePi()
+    logMemory(pi as never)
+    const corpus = path.join(scratch, 'sessions')
+    fs.cpSync(path.join(TESTDATA, 'sessions'), corpus, { recursive: true })
+    process.env.LOGMEM_SESSIONS_DIR = corpus
+    process.env.LOGMEM_SUBAGENTS_DIR = path.join(scratch, 'no-subagents')
+
+    const project = path.join(corpus, '--home-user-code-demo--')
+    const duplicate = path.join(project, 'duplicate.jsonl')
+    const original = path.join(
+        project,
+        '2026-01-02T03-04-05-000Z_01a0000a-0000-7000-8000-00000000a001.jsonl'
+    )
+    fs.copyFileSync(original, duplicate)
+    fs.utimesSync(duplicate, new Date(), new Date(Date.now() + 60_000))
+
+    const broken = path.join(project, 'broken.jsonl')
+    fs.writeFileSync(broken, '{"type":"model_change","id":"m","timestamp":"t"}\n')
+
+    const sink: Array<{ message: string; severity: string }> = []
+    await pi.commands.get('log').handler('stats', fakeCtx(sink))
+    const stats = sink.at(-1)?.message ?? ''
+    assert.match(stats, /session id conflicts: 1/)
+    assert.match(stats, new RegExp(`kept ${duplicate}, dropped ${original}`))
+    assert.match(stats, /skipped files: 1/)
+    assert.match(stats, /broken\.jsonl: no session header/)
 })
 
 test('an unopenable database registers nothing and warns exactly once from session_start', t => {

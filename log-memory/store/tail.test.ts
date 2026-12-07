@@ -8,6 +8,7 @@ import test, { type TestContext } from 'node:test'
 import { rebuildIndex } from './rebuild.ts'
 import { openIndex } from './schema.ts'
 import { scanCorpus, type ScanOptions, type SessionRecord } from './scan.ts'
+import { bodyReadCount, resetBodyReadCount } from './scan.ts'
 import { reindexFile, syncCorpus, syncFile } from './tail.ts'
 
 const SESSION_ID = '01a0000d-0000-7000-8000-00000000d001'
@@ -515,6 +516,172 @@ test('a scan error on a corpus root suppresses gone-removal entirely', t => {
     } finally {
         fs.chmodSync(sessionsRoot, 0o755)
     }
+})
+
+test('a header-less session file is skipped by the warm pass, other files unaffected', t => {
+    const ws = workspace(t)
+    write(path.join(ws.project, 'good.jsonl'), [header(), userText('indexable')])
+    const broken = path.join(ws.project, 'broken.jsonl')
+    fs.writeFileSync(broken, '{"type":"model_change","id":"m","timestamp":"t"}\n')
+    const db = openDb(t)
+
+    const result = syncCorpus(db, ws.options)
+    assert.equal(countRows(db, 'sessions'), 1)
+    assert.equal(countRows(db, 'blocks'), 1)
+    // §5.4: a per-file anomaly is reported, never fatal.
+    assert.deepEqual(result.errors, [])
+    assert.equal(result.skipped, 1)
+    assert.deepEqual(
+        result.skippedFiles.map(skip => skip.path),
+        [broken]
+    )
+    const skippedResult = result.files.find(item => item.status === 'skipped')
+    assert.ok(skippedResult, 'the header-less file produced no result')
+    assert.match(String(skippedResult.reason), /no session header/)
+})
+
+test('a duplicate id on the warm pass keeps the fresher file and reports it', t => {
+    const ws = workspace(t)
+    const first = path.join(ws.project, 'a.jsonl')
+    const second = path.join(ws.project, 'b.jsonl')
+    write(first, [header(), userText('the stale copy')])
+    const db = openDb(t)
+    syncCorpus(db, ws.options)
+
+    // Same session id from a second file, fresher than the indexed one.
+    write(second, [header(), userText('the fresh copy')])
+    const later = new Date(Date.now() + 60_000)
+    fs.utimesSync(second, later, later)
+
+    const result = syncCorpus(db, ws.options)
+    assert.deepEqual(result.conflicts, [{ id: SESSION_ID, kept: second, dropped: first }])
+    assert.equal(result.removed, 0)
+    assert.equal(countRows(db, 'sessions'), 1)
+    assert.equal(scalar(db, 'select path as v from sessions where id = ?', SESSION_ID), second)
+    assert.match(String(rowsOf(db, SESSION_ID)[0]?.['text']), /the fresh copy/)
+
+    // The older file must not take the id back on the next pass.
+    const again = syncCorpus(db, ws.options)
+    assert.equal(again.conflicts[0]?.kept, second)
+    assert.equal(scalar(db, 'select count(*) as v from sessions'), 1)
+    assert.match(String(rowsOf(db, SESSION_ID)[0]?.['text']), /the fresh copy/)
+})
+
+test('a per-file read error is surfaced in errors and is not a removal', t => {
+    const ws = workspace(t)
+    const file = path.join(ws.project, 'session.jsonl')
+    write(file, [header(), userText('already indexed')])
+    const db = openDb(t)
+    syncCorpus(db, ws.options)
+
+    // Growth forces a body read; the unreadable mode makes that read fail.
+    append(file, [userText('appended, then the file becomes unreadable')])
+    fs.chmodSync(file, 0o000)
+    t.after(() => {
+        try {
+            fs.chmodSync(file, 0o644)
+        } catch {}
+    })
+
+    const result = syncCorpus(db, ws.options)
+    assert.equal(result.removed, 0, 'a read failure was treated as a deletion')
+    assert.equal(result.errors.length, 1)
+    assert.equal(result.errors[0].path, file)
+    assert.equal(result.skipped, 1)
+    assert.equal(countRows(db, 'sessions'), 1)
+    assert.equal(countRows(db, 'blocks'), 1)
+})
+
+test('a warm pass decides from stat alone: an in-place rewrite is not even seen', t => {
+    const ws = workspace(t)
+    const file = path.join(ws.project, 'session.jsonl')
+    write(file, [header(), userText('the original widget note'), assistantText('ack')])
+    // A whole-millisecond mtime, so "restored" is exact on filesystems whose
+    // timestamps carry sub-millisecond digits that `utimes` rounds away.
+    const pinned = new Date('2026-01-02T04:00:00.000Z')
+    fs.utimesSync(file, pinned, pinned)
+    const db = openDb(t)
+    syncCorpus(db, ws.options)
+    const before = rowsOf(db, SESSION_ID)
+
+    // Same length, mtime restored: the §5.1 signature is unchanged, so nothing is
+    // read. A pass that parsed the body would change or lose these rows.
+    const original = fs.readFileSync(file, 'utf8')
+    const corrupted = original.replace('original widget', 'CORRUPTED widge')
+    assert.equal(corrupted.length, original.length)
+    fs.writeFileSync(file, corrupted)
+    fs.utimesSync(file, pinned, pinned)
+    const after = fs.statSync(file)
+    const cursor = db
+        .prepare('select offset, mtime from sessions where id = ?')
+        .get(SESSION_ID)
+    // The signature really is identical: same size, same mtime as the index saw.
+    assert.equal(after.size, Number(cursor?.['offset']))
+    assert.equal(Math.floor(after.mtimeMs), Number(cursor?.['mtime']))
+
+    resetBodyReadCount()
+    const result = syncCorpus(db, ws.options)
+    assert.equal(bodyReadCount(), 0, 'a warm pass read a corpus file body')
+    assert.equal(result.files.length, 1)
+    assert.equal(result.files[0].status, 'unchanged')
+    assert.deepEqual(rowsOf(db, SESSION_ID), before)
+})
+
+test('the warm pass does not scale with the size of an unchanged file', t => {
+    const ws = workspace(t)
+    const file = path.join(ws.project, 'big.jsonl')
+    write(file, [header(), userText('x'.repeat(8 * 1024 * 1024))])
+    const db = openDb(t)
+    syncCorpus(db, ws.options)
+    assert.equal(countRows(db, 'blocks'), 1)
+
+    resetBodyReadCount()
+    const warm = syncCorpus(db, ws.options)
+    // Asserting on the counter, not the clock: 8 MB of body reads would be the
+    // only way this pass could care how big the file is.
+    assert.equal(bodyReadCount(), 0)
+    assert.equal(warm.files[0].status, 'unchanged')
+    assert.equal(countRows(db, 'blocks'), 1)
+})
+
+test('a new subagent transcript inherits its parent cwd on the warm pass', t => {
+    const ws = workspace(t)
+    write(path.join(ws.project, 'session.jsonl'), [header(), userText('the parent')])
+    const db = openDb(t)
+    syncCorpus(db, ws.options)
+
+    const subagentId = '01a0000d-1111-7000-8000-00000000d0aa'
+    const transcript = path.join(ws.subagents, 'run-one.jsonl')
+    write(transcript, [
+        {
+            type: 'session',
+            version: 3,
+            id: subagentId,
+            timestamp: STAMP,
+            cwd: '/home/user/code/other',
+        },
+        userText('the child'),
+    ])
+    fs.writeFileSync(
+        path.join(ws.subagents, 'run-one.meta'),
+        JSON.stringify({
+            sessionHeaderId: subagentId,
+            parentSessionId: SESSION_ID,
+            agent: 'worker',
+        })
+    )
+
+    syncCorpus(db, ws.options)
+    const row = db
+        .prepare('select cwd, project, parent, agent from sessions where id = ?')
+        .get(subagentId)
+    assert.ok(row, 'the new transcript was not indexed')
+    // §4/§11: the parent's cwd wins, exactly as `finish` resolves it on a scan.
+    assert.equal(row['cwd'], CWD)
+    assert.equal(row['project'], 'home-user-code-demo')
+    assert.equal(row['parent'], SESSION_ID)
+    assert.equal(row['agent'], 'worker')
+    assertSameAsRebuild(t, db, ws.options)
 })
 
 test('blocks_fts renders a snippet after a per-file re-index', t => {

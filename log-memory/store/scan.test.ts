@@ -6,13 +6,16 @@ import * as path from 'node:path'
 import test, { type TestContext } from 'node:test'
 
 import {
+    bodyReadCount,
     completeLines,
     defaultSessionsRoot,
     defaultSubagentsRoot,
     encodeProject,
     gitToplevel,
     readSessionFile,
+    resetBodyReadCount,
     scanCorpus,
+    scanPaths,
     tailHash,
 } from './scan.ts'
 
@@ -383,7 +386,7 @@ test('a missing corpus root is absent, not a failure', t => {
     )
 })
 
-test('an unreadable directory is an error, never an empty scan', t => {
+test('an unreadable nested directory is a skip, never a silently empty scan', t => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'logmem-scan-'))
     const root = path.join(dir, 'corpus')
     writeSession(
@@ -404,12 +407,38 @@ test('an unreadable directory is an error, never an empty scan', t => {
         toplevel: noToplevel,
     })
     assert.equal(result.sessions.length, 1)
+    // A nested unreadable directory hides its files; that is a per-file anomaly,
+    // not evidence the corpus is broken, so the index is still buildable.
+    assert.deepEqual(result.errors, [])
+    assert.equal(result.skipped.length, 1)
+    assert.equal(result.skipped[0].path, locked)
+    assert.match(result.skipped[0].reason, /EACCES|permission denied/i)
+})
+
+test('an unreadable corpus root is fatal, not an empty scan', t => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'logmem-scan-'))
+    const root = path.join(dir, 'corpus')
+    writeSession(
+        root,
+        '--home-user-code-a--/session.jsonl',
+        header(OTHER_ID, '/home/user/code/a')
+    )
+    fs.chmodSync(root, 0o000)
+    t.after(() => fs.chmodSync(root, 0o755))
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+
+    const result = scanCorpus({
+        sessionsRoot: root,
+        subagentsRoot: path.join(dir, 'absent'),
+        toplevel: noToplevel,
+    })
+    assert.equal(result.sessions.length, 0)
     assert.equal(result.errors.length, 1)
-    assert.equal(result.errors[0].path, locked)
+    assert.equal(result.errors[0].path, root)
     assert.match(result.errors[0].reason, /EACCES|permission denied/i)
 })
 
-test('a session file with no header is an error, not a silently dropped file', t => {
+test('a session file with no header is skipped, not a failed scan', t => {
     const root = path.join(scratch(t), 'corpus')
     const target = path.join(root, '--tmp--', 'broken.jsonl')
     fs.mkdirSync(path.dirname(target), { recursive: true })
@@ -419,11 +448,14 @@ test('a session file with no header is an error, not a silently dropped file', t
         subagentsRoot: path.join(root, 'absent'),
         toplevel: noToplevel,
     })
-    assert.equal(result.errors.length, 1)
-    assert.match(result.errors[0].reason, /no session header/)
+    assert.deepEqual(result.errors, [])
+    assert.equal(result.sessions.length, 0)
+    assert.equal(result.skipped.length, 1)
+    assert.equal(result.skipped[0].path, target)
+    assert.match(result.skipped[0].reason, /no session header/)
 })
 
-test('a duplicate session id is reported, and the fresher file is kept', t => {
+test('a duplicate session id is a conflict, and the fresher file is kept', t => {
     const root = path.join(scratch(t), 'corpus')
     const older = writeSession(root, '--tmp--/older.jsonl', header(OTHER_ID, '/tmp'))
     const newer = writeSession(root, '--tmp--/newer.jsonl', header(OTHER_ID, '/tmp'))
@@ -436,11 +468,11 @@ test('a duplicate session id is reported, and the fresher file is kept', t => {
     })
     assert.equal(result.sessions.length, 1)
     assert.equal(result.sessions[0].path, newer)
-    assert.equal(result.errors.length, 1)
-    assert.match(result.errors[0].reason, /duplicate session id/)
+    assert.deepEqual(result.errors, [])
+    assert.deepEqual(result.conflicts, [{ id: OTHER_ID, kept: newer, dropped: older }])
 })
 
-test('an unreadable .meta is an error rather than a wrong id', t => {
+test('an unreadable .meta is a skip rather than a wrong id', t => {
     const root = path.join(scratch(t), 'subagents')
     writeSession(root, '01a0000b-0000-7000-8000-00000000b0ac.jsonl', [
         ...header('01a0000b-4444-7000-8000-00000000b0ac', '/tmp'),
@@ -454,8 +486,12 @@ test('an unreadable .meta is an error rather than a wrong id', t => {
         subagentsRoot: root,
         toplevel: noToplevel,
     })
-    assert.equal(result.errors.length, 1)
-    assert.match(result.errors[0].reason, /unreadable subagent metadata/)
+    assert.deepEqual(result.errors, [])
+    // The header still supplies the id, so the session is indexed either way.
+    assert.equal(result.sessions.length, 1)
+    assert.equal(result.sessions[0].id, '01a0000b-4444-7000-8000-00000000b0ac')
+    assert.equal(result.skipped.length, 1)
+    assert.match(result.skipped[0].reason, /unreadable subagent metadata/)
 })
 
 test('the corpus roots are overridable through the environment', t => {
@@ -475,6 +511,62 @@ test('the corpus roots are overridable through the environment', t => {
     assert.equal(defaultSubagentsRoot(), path.resolve(SUBAGENTS))
     const result = scanCorpus({ toplevel: noToplevel })
     assert.equal(result.sessions.length, 4)
+})
+
+test('scanPaths is the stat-only signature of the same file set', () => {
+    resetBodyReadCount()
+    const paths = scanPaths({
+        sessionsRoot: SESSIONS,
+        subagentsRoot: SUBAGENTS,
+        toplevel: noToplevel,
+    })
+    // §5.1's whole budget: a warm pass must not open a single corpus file.
+    assert.equal(bodyReadCount(), 0)
+    assert.deepEqual(paths.errors, [])
+    assert.deepEqual(paths.skipped, [])
+    assert.equal(paths.counts.metaWithoutJsonl, 1)
+    assert.equal(paths.counts.asyncWithoutJsonl, 1)
+
+    const stats = scanCorpus({
+        sessionsRoot: SESSIONS,
+        subagentsRoot: SUBAGENTS,
+        toplevel: noToplevel,
+    })
+    assert.deepEqual(
+        paths.files.map(entry => entry.path).sort(),
+        stats.sessions.map(record => record.path).sort()
+    )
+    for (const entry of paths.files) {
+        const info = fs.statSync(entry.path)
+        assert.equal(entry.size, info.size, 'size for ' + entry.path)
+        assert.equal(entry.mtime, Math.floor(info.mtimeMs), 'mtime for ' + entry.path)
+        assert.equal(entry.root, entry.corpus === 'session' ? SESSIONS : SUBAGENTS)
+    }
+})
+
+test('scanPaths counts a nested unreadable directory as a skip too', t => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'logmem-scan-'))
+    const root = path.join(dir, 'corpus')
+    writeSession(
+        root,
+        '--home-user-code-a--/readable.jsonl',
+        header(OTHER_ID, '/home/user/code/a')
+    )
+    const locked = path.join(root, '--home-user-code-b--')
+    fs.mkdirSync(locked, { recursive: true })
+    fs.chmodSync(locked, 0o000)
+    t.after(() => fs.chmodSync(locked, 0o755))
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+
+    const paths = scanPaths({
+        sessionsRoot: root,
+        subagentsRoot: path.join(root, 'absent'),
+        toplevel: noToplevel,
+    })
+    assert.equal(paths.files.length, 1)
+    assert.deepEqual(paths.errors, [])
+    assert.equal(paths.skipped.length, 1)
+    assert.equal(paths.skipped[0].path, locked)
 })
 
 test('readSessionFile reports the cursor a tail pass will resume from', () => {

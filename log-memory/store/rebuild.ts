@@ -11,17 +11,19 @@
  * maintain itself, and the `'delete'` command needs the old text, which only the
  * trigger has (§4).
  *
- * The scan happens *before* the transaction and aborts it. §8.1's invariant
- * (a failed scan is not an empty one) would otherwise delete the whole index and
- * replace it with rows from a corpus that was only half readable.
+ * The scan happens *before* the transaction and aborts it, but only a failed
+ * **scan** — an unreadable configured root — is fatal. A duplicate id, a
+ * header-less file or one unreadable file is a per-file anomaly: it is reported
+ * in `conflicts`/`skipped` and the rest of the corpus is indexed, because
+ * refusing to build makes every tool unavailable for one bad file (§5.4).
  */
 
-import * as fs from 'node:fs'
 import type { DatabaseSync } from 'node:sqlite'
 
 import { parseEntry, type ParsedBlock } from './parse.ts'
 import {
     completeLines,
+    readBody,
     scanCorpus,
     tailHash,
     type ScanError,
@@ -35,6 +37,10 @@ export interface RebuildResult {
     /** System messages with a non-empty `sections` map — §7's tripwire, from the scan. */
     sections: number
     elapsedMs: number
+    /** Duplicate session ids: the fresher file's rows are the ones in the index. */
+    conflicts: number
+    /** Files the scan had to leave out (no header, unreadable) — §5.4's soft failures. */
+    skipped: number
 }
 
 export class IncompleteCorpusError extends Error {
@@ -72,7 +78,6 @@ export function rebuildIndex(db: DatabaseSync, options: ScanOptions = {}): Rebui
     const started = Date.now()
     const scan = scanCorpus(options)
     if (scan.errors.length > 0) throw new IncompleteCorpusError(scan.errors)
-
     const insertSession = db.prepare(INSERT_SESSION)
     const insertBlock = db.prepare(INSERT_BLOCK)
     let blocks = 0
@@ -135,6 +140,8 @@ export function rebuildIndex(db: DatabaseSync, options: ScanOptions = {}): Rebui
         blocks,
         sections: scan.counts.sections,
         elapsedMs: Date.now() - started,
+        conflicts: scan.conflicts.length,
+        skipped: scan.skipped.length + scan.counts.skipped,
     }
 }
 
@@ -150,7 +157,7 @@ function readRows(record: SessionRecord): {
     entries: number
     tail: string
 } {
-    const buf = fs.readFileSync(record.path)
+    const buf = readBody(record.path)
     const rows: ParsedBlock[] = []
     let offset = 0
     let entries = 0

@@ -31,8 +31,7 @@ export interface BgRunControlInfo {
 }
 
 export type BgRunControlResult =
-    | { ok: true; id: string; status: JobStatus }
-    | { ok: false; id: string; reason: string }
+    { ok: true; id: string; status: JobStatus } | { ok: false; id: string; reason: string }
 
 export interface BgRunControlService {
     version: 1
@@ -42,6 +41,19 @@ export interface BgRunControlService {
     stop(id: string): Promise<BgRunControlResult>
     /** Fires after every job start and settle; returns an unsubscribe. */
     subscribe(listener: () => void): () => void
+}
+
+export type BgRunCompletionStatus = 'completed' | 'failed' | 'killed'
+
+export interface BgRunCompletionJob {
+    id: string
+    label: string
+    command: string
+    status: BgRunCompletionStatus
+    exitCode: number | null
+    startedAt: number
+    endedAt: number | null
+    logPath: string
 }
 
 const NOTIFY_BATCH_MS = 50
@@ -75,12 +87,26 @@ function describeJobs(jobs: Job[]): string {
 }
 
 function completionMessage(jobs: Job[]): string {
-    const lines = jobs.map((job) => describeJob(job))
+    const lines = jobs.map(job => describeJob(job))
     const head =
         jobs.length === 1
             ? 'Background job finished:'
             : `${jobs.length} background jobs finished:`
     return `${head}\n${lines.join('\n')}\n\nRead the log to see the output.`
+}
+
+function completionJob(job: Job): BgRunCompletionJob {
+    return {
+        id: job.id,
+        label: job.label,
+        command: job.command,
+        // Only settled jobs are queued for notification, so status is never 'running'.
+        status: job.status as BgRunCompletionStatus,
+        exitCode: job.exitCode,
+        startedAt: job.startedAt,
+        endedAt: job.endedAt,
+        logPath: job.logPath,
+    }
 }
 
 export default function bgRun(pi: ExtensionAPI) {
@@ -95,7 +121,15 @@ export default function bgRun(pi: ExtensionAPI) {
         pendingNotify = []
         if (jobs.length === 0) return
         try {
-            pi.sendUserMessage(completionMessage(jobs), { deliverAs: 'steer' })
+            pi.sendMessage(
+                {
+                    customType: 'bg-run-completion',
+                    content: completionMessage(jobs),
+                    display: true,
+                    details: { jobs: jobs.map(completionJob) },
+                },
+                { deliverAs: 'steer', triggerTurn: true }
+            )
         } catch {
             // The session may be ending.
         }
@@ -104,7 +138,7 @@ export default function bgRun(pi: ExtensionAPI) {
     const createManager = () =>
         new JobManager({
             runDir: fs.mkdtempSync(path.join(os.tmpdir(), 'bg-run-')),
-            onSettled: (job) => {
+            onSettled: job => {
                 if (job.status === 'killed') return
                 pendingNotify.push(job)
                 notifyTimer ??= setTimeout(flushNotifications, NOTIFY_BATCH_MS)
@@ -128,7 +162,7 @@ export default function bgRun(pi: ExtensionAPI) {
     const service: BgRunControlService = {
         version: 1,
         list: () =>
-            (manager?.list() ?? []).map((job) => ({
+            (manager?.list() ?? []).map(job => ({
                 id: job.id,
                 label: job.label,
                 command: job.command,
@@ -141,7 +175,11 @@ export default function bgRun(pi: ExtensionAPI) {
                 const job = await requireManager().stop(id)
                 return { ok: true, id, status: job.status }
             } catch (error) {
-                return { ok: false, id, reason: error instanceof Error ? error.message : String(error) }
+                return {
+                    ok: false,
+                    id,
+                    reason: error instanceof Error ? error.message : String(error),
+                }
             }
         },
         subscribe(listener) {

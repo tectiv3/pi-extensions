@@ -64,6 +64,10 @@ declare module '@earendil-works/pi-coding-agent' {
             renderer: EntryRenderer<T>
         ): void
         sendUserMessage(text: string, opts?: { deliverAs?: string }): void
+        sendMessage<T = unknown>(
+            message: Pick<CustomMessage<T>, 'customType' | 'content' | 'display' | 'details'>,
+            opts?: { triggerTurn?: boolean; deliverAs?: 'steer' | 'followUp' | 'nextTurn' }
+        ): void
         exec(
             command: string,
             args: string[],
@@ -166,6 +170,16 @@ declare module '@earendil-works/pi-coding-agent' {
         fg(color: string, text: string): string
         bg(color: string, text: string): string
         bold(text: string): string
+    }
+
+    export interface CustomMessage<T = unknown> {
+        role: 'custom'
+        customType: string
+        content:
+            string | Array<{ type: string; text?: string; data?: string; mimeType?: string }>
+        display: boolean
+        details?: T
+        timestamp: number
     }
 
     export interface CustomEntry<T = unknown> {

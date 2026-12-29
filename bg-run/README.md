@@ -19,13 +19,31 @@ point. The widget, panel, persistence and per-project sharing were dropped.
   exited.
 - At most 10 jobs run at once. Settled jobs stay listed until 50 newer ones push them out.
 
-## Paseo control service
+## Paseo control channel
 
-`globalThis[Symbol.for('pi-extensions:bg-run:control')]`, version 1. The symbol string is the
-contract; the types are exported from `index.ts`.
+Correlated request/reply over the shared `pi.events` EventBus. Channel names and payload
+types live in `../paseo-control.ts` and are re-exported from `index.ts`.
 
-| Member | Behavior |
-|---|---|
-| `list()` | This session's jobs: `id`, `label`, `command`, `status`, `startedAt` (epoch ms), `capabilities` (`['stop']` while running). |
-| `stop(id)` | Same path as `bg_kill`. Resolves after the job exits; `{ ok: false, reason }` for unknown or settled ids. |
-| `subscribe(listener)` | Called after every start and settle. Returns an unsubscribe. |
+- request channel: `paseo:bg-run:control`
+- reply channel: `paseo:bg-run:control:reply`
+
+```ts
+type BgRunControlRequest = { requestId: string; action: 'stop'; id: string }
+
+type BgRunControlReply =
+    | {
+          requestId: string
+          ok: true
+          id: string
+          status: 'running' | 'completed' | 'failed' | 'killed'
+      }
+    | { requestId: string; ok: false; id: string; reason: string }
+```
+
+`stop` uses the same path as `bg_kill`: it resolves after the job exits, and unknown or
+already settled ids reply `{ ok: false, id, reason }`. Every reply echoes the request's
+`requestId`; a payload without a string `requestId` is ignored, and an action other than
+`stop` replies `{ ok: false, id, reason }`. The handler is registered at extension load and
+ensured on `session_start` (no duplicate on re-registration), and unsubscribed on
+`session_shutdown`, so requests after shutdown get no reply (the client treats its timeout
+as no control channel).

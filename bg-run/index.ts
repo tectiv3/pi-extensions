@@ -5,33 +5,30 @@
  * Forked from pi-bg-run (huanhc1311, MIT) as a starting point. Jobs belong to
  * the session that started them and are stopped when it ends.
  *
- * Paseo's runtime bridge reads a control service from
- * globalThis[Symbol.for('pi-extensions:bg-run:control')] (version 1) to show
- * and stop jobs without an LLM turn. The symbol string is the contract.
+ * Paseo's runtime bridge sends control requests over the shared pi.events
+ * EventBus (`paseo:bg-run:control`) and waits for a correlated reply
+ * (`paseo:bg-run:control:reply`). Channel names and payload types live in
+ * ../paseo-control.ts.
  */
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
-import type { ExtensionAPI } from '@earendil-works/pi-coding-agent'
+import type { EventBus, ExtensionAPI } from '@earendil-works/pi-coding-agent'
 import { Type } from 'typebox'
-import { JobManager, formatElapsed, type Job, type JobStatus } from './jobs.ts'
+import {
+    BG_RUN_CONTROL_REPLY_CHANNEL,
+    BG_RUN_CONTROL_REQUEST_CHANNEL,
+    type BgRunControlInfo,
+    type BgRunControlReply,
+    type BgRunControlResult,
+} from '../paseo-control.ts'
+import { JobManager, formatElapsed, type Job } from './jobs.ts'
 
-export const BG_RUN_CONTROL_SYMBOL = Symbol.for('pi-extensions:bg-run:control')
-
-export type BgRunCapability = 'stop'
-
-export interface BgRunControlInfo {
-    id: string
-    label: string
-    command: string
-    status: JobStatus
-    /** Epoch milliseconds. */
-    startedAt: number
-    capabilities: BgRunCapability[]
-}
-
-export type BgRunControlResult =
-    { ok: true; id: string; status: JobStatus } | { ok: false; id: string; reason: string }
+export type {
+    BgRunCapability,
+    BgRunControlInfo,
+    BgRunControlResult,
+} from '../paseo-control.ts'
 
 export interface BgRunControlService {
     version: 1
@@ -54,6 +51,90 @@ export interface BgRunCompletionJob {
     startedAt: number
     endedAt: number | null
     logPath: string
+}
+
+function isControlRecord(value: unknown): value is Record<string, unknown> {
+    return typeof value === 'object' && value !== null
+}
+
+function emitBgRunControlReply(bus: EventBus, reply: BgRunControlReply): void {
+    try {
+        bus.emit(BG_RUN_CONTROL_REPLY_CHANNEL, reply)
+    } catch {
+        // A failed reply is indistinguishable from a timeout and must not break the handler.
+    }
+}
+
+async function handleBgRunControlRequest(
+    bus: EventBus,
+    service: BgRunControlService,
+    data: unknown
+): Promise<void> {
+    if (!isControlRecord(data)) return
+    const requestId = data.requestId
+    if (typeof requestId !== 'string' || requestId.length === 0) return
+    const id = typeof data.id === 'string' ? data.id : ''
+    try {
+        if (data.action !== 'stop') {
+            emitBgRunControlReply(bus, {
+                requestId,
+                ok: false,
+                id,
+                reason: `Pi background work control does not support ${String(data.action)}`,
+            })
+            return
+        }
+        const result = await service.stop(id)
+        if ('reason' in result) {
+            emitBgRunControlReply(bus, {
+                requestId,
+                ok: false,
+                id: result.id,
+                reason: result.reason,
+            })
+            return
+        }
+        emitBgRunControlReply(bus, {
+            requestId,
+            ok: true,
+            id: result.id,
+            status: result.status,
+        })
+    } catch (error) {
+        emitBgRunControlReply(bus, {
+            requestId,
+            ok: false,
+            id,
+            reason: error instanceof Error ? error.message : String(error),
+        })
+    }
+}
+
+const controlSubscriptions = new WeakMap<EventBus, () => void>()
+
+function subscribeBgRunControl(
+    bus: EventBus,
+    service: BgRunControlService
+): (() => void) | undefined {
+    controlSubscriptions.get(bus)?.()
+    let unsubscribe: (() => void) | undefined
+    try {
+        unsubscribe = bus.on(BG_RUN_CONTROL_REQUEST_CHANNEL, data => {
+            void handleBgRunControlRequest(bus, service, data)
+        })
+    } catch {
+        return undefined
+    }
+    const detach = () => {
+        if (controlSubscriptions.get(bus) === detach) controlSubscriptions.delete(bus)
+        try {
+            unsubscribe?.()
+        } catch {
+            // The bus may already be gone; detaching is best effort.
+        }
+    }
+    controlSubscriptions.set(bus, detach)
+    return detach
 }
 
 const NOTIFY_BATCH_MS = 50
@@ -187,7 +268,17 @@ export default function bgRun(pi: ExtensionAPI) {
             return () => listeners.delete(listener)
         },
     }
-    ;(globalThis as Record<symbol, unknown>)[BG_RUN_CONTROL_SYMBOL] = service
+    let unsubscribeControl: (() => void) | undefined
+    const attachControl = () => {
+        if (unsubscribeControl) return
+        unsubscribeControl = subscribeBgRunControl(pi.events, service)
+    }
+    const detachControl = () => {
+        const drop = unsubscribeControl
+        unsubscribeControl = undefined
+        drop?.()
+    }
+    attachControl()
 
     pi.registerTool({
         name: 'bg_run',
@@ -236,9 +327,11 @@ export default function bgRun(pi: ExtensionAPI) {
 
     pi.on('session_start', () => {
         manager = createManager()
+        attachControl()
     })
 
     pi.on('session_shutdown', async () => {
+        detachControl()
         const ending = manager
         manager = undefined
         if (notifyTimer) clearTimeout(notifyTimer)

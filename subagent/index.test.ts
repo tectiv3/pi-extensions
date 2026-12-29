@@ -13,6 +13,11 @@ import { tmpdir } from 'node:os'
 import { createHash } from 'node:crypto'
 import { join } from 'node:path'
 import test, { type TestContext } from 'node:test'
+import {
+    SUBAGENT_CONTROL_REPLY_CHANNEL,
+    SUBAGENT_CONTROL_REQUEST_CHANNEL,
+    type SubagentControlInfo,
+} from '../paseo-control.ts'
 import { ASYNC_DIR_SUFFIX, ASYNC_RETENTION_MS, sweepExpiredAsyncDirs } from './run-storage.ts'
 import { advanceSessionEpoch, currentSessionEpoch } from './session-epoch.ts'
 
@@ -101,12 +106,39 @@ type Tool = {
     ) => Promise<ToolResult>
 }
 
+interface ControlBus {
+    emit(channel: string, data: unknown): void
+    on(channel: string, handler: (data: unknown) => void): () => void
+}
+
+function createControlBus(): ControlBus {
+    const handlers = new Map<string, Set<(data: unknown) => void>>()
+    return {
+        emit(channel, data) {
+            for (const handler of [...(handlers.get(channel) ?? [])]) handler(data)
+        },
+        on(channel, handler) {
+            let set = handlers.get(channel)
+            if (!set) {
+                set = new Set()
+                handlers.set(channel, set)
+            }
+            set.add(handler)
+            return () => {
+                set.delete(handler)
+                if (set.size === 0 && handlers.get(channel) === set) handlers.delete(channel)
+            }
+        },
+    }
+}
+
 type Dispatch = {
     module: SubagentModule
     subagent: Tool
     tools: Map<string, Tool>
     entries: EntryRecord[]
     handlers: Map<string, (...args: unknown[]) => unknown>
+    bus: ControlBus
 }
 
 let dispatch: Promise<Dispatch> | undefined
@@ -118,6 +150,7 @@ function loadDispatch(): Promise<Dispatch> {
         const tools = new Map<string, Tool>()
         const entries: EntryRecord[] = []
         const handlers = new Map<string, (...args: unknown[]) => unknown>()
+        const bus = createControlBus()
         module.default({
             registerTool: (tool: Tool) => tools.set(tool.name, tool),
             registerCommand: () => {},
@@ -129,10 +162,11 @@ function loadDispatch(): Promise<Dispatch> {
                 handlers.set(event, handler),
             appendEntry: (customType: string, data: unknown) =>
                 entries.push({ customType, data }),
+            events: bus,
         })
         const subagent = tools.get('subagent')
         assert.ok(subagent, 'the subagent tool was registered')
-        return { module, subagent, tools, entries, handlers }
+        return { module, subagent, tools, entries, handlers, bus }
     })()
     return dispatch
 }
@@ -859,45 +893,65 @@ test('a resume re-checks liveness after the trust confirm', async t => {
 
 // ── Programmatic control service ─────────────────────────────────────
 //
-// Paseo's in-process bridge reads this off globalThis. These tests pin the
-// contract key, the capabilities derived from state, and fail-closed behavior.
+// Paseo's in-process bridge talks to the extension over pi.events request/reply.
+// These tests pin the correlated channels, the capabilities derived from state,
+// and fail-closed behavior.
 
-const CONTROL_KEY = 'pi-extensions:subagent:control'
+type ControlReply = { requestId: string; ok: boolean; [key: string]: unknown }
 
-interface ControlInfo {
-    id: string
-    agent?: string
-    status: string
-    background: boolean
-    capabilities: string[]
-    sessionFile?: string
-    title?: string
+let nextControlRequestId = 0
+
+function controlRequest(
+    bus: ControlBus,
+    payload: Record<string, unknown>,
+    timeoutMs = 2000
+): Promise<ControlReply> {
+    const requestId = `req-${++nextControlRequestId}`
+    return new Promise((resolve, reject) => {
+        let settled = false
+        let unsubscribe = () => {}
+        const timer = setTimeout(() => {
+            if (settled) return
+            settled = true
+            unsubscribe()
+            reject(new Error(`timed out waiting for ${String(payload.action)} reply`))
+        }, timeoutMs)
+        unsubscribe = bus.on(SUBAGENT_CONTROL_REPLY_CHANNEL, data => {
+            if (settled || typeof data !== 'object' || data === null) return
+            const reply = data as Record<string, unknown>
+            if (reply.requestId !== requestId) return
+            settled = true
+            clearTimeout(timer)
+            unsubscribe()
+            resolve(reply as ControlReply)
+        })
+        bus.emit(SUBAGENT_CONTROL_REQUEST_CHANNEL, { ...payload, requestId })
+    })
 }
 
-interface ControlResult {
-    ok: boolean
-    id: string
-    status?: string
-    reason?: string
+async function controlList(bus: ControlBus): Promise<SubagentControlInfo[]> {
+    const reply = await controlRequest(bus, { action: 'list' })
+    assert.equal(reply.ok, true, JSON.stringify(reply))
+    assert.ok(Array.isArray(reply.runs))
+    return reply.runs as SubagentControlInfo[]
 }
 
-interface ControlService {
-    version: number
-    list(): ControlInfo[]
-    stop(id: string): Promise<ControlResult>
-    background(id: string): Promise<ControlResult>
-}
-
-function controlService(): ControlService {
-    const service = (globalThis as unknown as Record<symbol, ControlService | undefined>)[
-        Symbol.for(CONTROL_KEY)
-    ]
-    assert.ok(service, 'extension init published the control service')
-    return service
+async function waitForControlRow(
+    bus: ControlBus,
+    predicate: (row: SubagentControlInfo) => boolean,
+    what: string
+): Promise<SubagentControlInfo> {
+    const deadline = Date.now() + 10_000
+    for (;;) {
+        const row = (await controlList(bus)).find(predicate)
+        if (row) return row
+        if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}`)
+        await new Promise(resolve => setTimeout(resolve, 25))
+    }
 }
 
 /** The extension factory runs once per load and again on reload. */
-function stubExtensionApi(): unknown {
+function stubExtensionApi(events = createControlBus()): unknown {
     return {
         registerTool: () => {},
         registerCommand: () => {},
@@ -907,20 +961,25 @@ function stubExtensionApi(): unknown {
         registerToolRenderer: () => {},
         on: () => {},
         appendEntry: () => {},
+        events,
     }
 }
 
 /** A fresh init whose lifecycle handlers the test drives itself. */
 function initWithHandlers(
-    module: SubagentModule
-): Map<string, (...args: unknown[]) => unknown> {
+    module: SubagentModule,
+    events: ControlBus = createControlBus()
+): {
+    handlers: Map<string, (...args: unknown[]) => unknown>
+    bus: ControlBus
+} {
     const handlers = new Map<string, (...args: unknown[]) => unknown>()
     module.default({
-        ...(stubExtensionApi() as Record<string, unknown>),
+        ...(stubExtensionApi(events) as Record<string, unknown>),
         on: (event: string, handler: (...args: unknown[]) => unknown) =>
             handlers.set(event, handler),
     })
-    return handlers
+    return { handlers, bus: events }
 }
 
 const CONTROL_ABORTED_ID = '0195f2c4-7b1e-7c3a-9f21-8d0e6a4b2caa'
@@ -978,23 +1037,25 @@ function seedControlStore(agentDir: string): string {
     return dir
 }
 
-test('init publishes the control service under the contract symbol and re-init replaces it', async () => {
-    const { module } = await loadDispatch()
-    const first = controlService()
+test('init registers the control handler on pi.events and re-init replaces it without duplicates', async t => {
+    tempAgentDir(t)
+    const { module, bus } = await loadDispatch()
+    const replies: unknown[] = []
+    const unsubscribe = bus.on(SUBAGENT_CONTROL_REPLY_CHANNEL, data => replies.push(data))
+    await controlList(bus)
+    assert.equal(replies.length, 1, 'one reply for one request')
 
-    assert.equal(first.version, 1)
-    assert.deepEqual(Object.keys(first).sort(), ['background', 'list', 'stop', 'version'])
-
-    module.default(stubExtensionApi())
-    const second = controlService()
-    assert.notEqual(second, first, 'a re-init publishes a fresh service')
-    assert.equal(second.version, 1)
+    const reinit = initWithHandlers(module, bus)
+    const replacement = await controlRequest(reinit.bus, { action: 'list' })
+    assert.equal(replacement.ok, true)
+    assert.equal(replies.length, 2, 're-init replaced the handler instead of adding one')
+    unsubscribe()
 })
 
 test('list exposes active and persisted rows with state-derived capabilities', async t => {
     const agentDir = tempAgentDir(t)
     seedControlStore(agentDir)
-    const { subagent } = await loadDispatch()
+    const { subagent, bus } = await loadDispatch()
     // The persisted rows are session-scoped; this is the capture point.
     await subagent.execute(
         'capture-session',
@@ -1004,7 +1065,7 @@ test('list exposes active and persisted rows with state-derived capabilities', a
         makeCtx(agentDir)
     )
 
-    const infos = controlService().list()
+    const infos = await controlList(bus)
     const byId = new Map(infos.map(info => [info.id, info]))
     // Another session's meta, a meta without parentSessionId, and an unparsable
     // meta are all out of scope.
@@ -1034,29 +1095,49 @@ test('list exposes active and persisted rows with state-derived capabilities', a
 
 test('control operations fail closed instead of throwing', async t => {
     tempAgentDir(t)
-    await loadDispatch()
-    const service = controlService()
+    const { bus } = await loadDispatch()
     const unknownId = '0195f2c4-7b1e-7c3a-9f21-8d0e6a4b2cff'
 
-    const stop = await service.stop(unknownId)
+    const stop = await controlRequest(bus, { action: 'stop', id: unknownId })
     assert.equal(stop.ok, false)
     assert.equal(stop.id, unknownId)
-    assert.match(stop.reason ?? '', /no running subagent with id/)
+    assert.match(String(stop.reason), /no running subagent with id/)
 
-    const background = await service.background(unknownId)
+    const background = await controlRequest(bus, { action: 'background', id: unknownId })
     assert.equal(background.ok, false)
     assert.equal(background.id, unknownId)
-    assert.match(background.reason ?? '', /no running subagent with id/)
+    assert.match(String(background.reason), /no running subagent with id/)
 
-    assert.deepEqual(service.list(), [], 'an empty store lists nothing')
+    assert.deepEqual(await controlList(bus), [], 'an empty store lists nothing')
+})
+
+test('control requests validate payloads and stay correlated', async t => {
+    tempAgentDir(t)
+    const { bus } = await loadDispatch()
+
+    const unsupported = await controlRequest(bus, { action: 'dance', id: 'run-1' })
+    assert.equal(unsupported.ok, false)
+    assert.equal(unsupported.id, 'run-1')
+    assert.match(String(unsupported.reason), /does not support dance/)
+
+    const missingId = await controlRequest(bus, { action: 'stop' })
+    assert.equal(missingId.ok, false)
+    assert.equal(missingId.id, '')
+    assert.match(String(missingId.reason), /id is required/)
+
+    const rawReplies: unknown[] = []
+    const off = bus.on(SUBAGENT_CONTROL_REPLY_CHANNEL, data => rawReplies.push(data))
+    bus.emit(SUBAGENT_CONTROL_REQUEST_CHANNEL, { action: 'list' })
+    await new Promise(resolve => setTimeout(resolve, 20))
+    off()
+    assert.equal(rawReplies.length, 0, 'a payload without a requestId gets no reply')
 })
 
 test('a live foreground run advertises background and stop, and both drive it', async t => {
     const agentDir = tempAgentDir(t)
     seedAgent(agentDir)
     useFakePi(t, agentDir, { waitForRelease: true })
-    const { subagent } = await loadDispatch()
-    const service = controlService()
+    const { subagent, bus } = await loadDispatch()
 
     const pending = subagent.execute(
         'tool-call-control',
@@ -1066,8 +1147,9 @@ test('a live foreground run advertises background and stop, and both drive it', 
         makeCtx(agentDir, 'print')
     )
 
-    const live = await waitFor(
-        () => service.list().find(info => info.status === 'running'),
+    const live = await waitForControlRow(
+        bus,
+        info => info.status === 'running',
         'the live registry row'
     )
     assert.equal(live.background, false)
@@ -1076,41 +1158,45 @@ test('a live foreground run advertises background and stop, and both drive it', 
 
     // Exact ids only: with one run live, an empty id or a unique suffix must not
     // resolve to it the way the human-facing commands do.
-    const empty = await service.stop('')
+    const empty = await controlRequest(bus, { action: 'stop', id: '' })
     assert.equal(empty.ok, false)
-    assert.match(empty.reason ?? '', /id is required/)
-    const suffix = await service.stop(live.id.slice(-8))
+    assert.match(String(empty.reason), /id is required/)
+    const suffix = await controlRequest(bus, { action: 'stop', id: live.id.slice(-8) })
     assert.equal(suffix.ok, false)
-    assert.match(suffix.reason ?? '', /no running subagent with id/)
-    const suffixBackground = await service.background(live.id.slice(-8))
+    assert.match(String(suffix.reason), /no running subagent with id/)
+    const suffixBackground = await controlRequest(bus, {
+        action: 'background',
+        id: live.id.slice(-8),
+    })
     assert.equal(suffixBackground.ok, false)
     assert.equal(
-        service.list().find(info => info.id === live.id)?.status,
+        (await controlList(bus)).find(info => info.id === live.id)?.status,
         'running',
         'the refused calls left the run alone'
     )
 
-    const converted = await service.background(live.id)
+    const converted = await controlRequest(bus, { action: 'background', id: live.id })
     assert.equal(converted.ok, true)
     assert.equal(converted.id, live.id)
 
-    const after = service.list().find(info => info.id === live.id)
+    const after = (await controlList(bus)).find(info => info.id === live.id)
     assert.ok(after)
     assert.equal(after.background, true)
     // One-shot conversion: the manager's refusals apply unchanged.
     assert.deepEqual(after.capabilities, ['stop'])
-    const again = await service.background(live.id)
+    const again = await controlRequest(bus, { action: 'background', id: live.id })
     assert.equal(again.ok, false)
-    assert.match(again.reason ?? '', /already backgrounded$/)
+    assert.match(String(again.reason), /already backgrounded$/)
 
     // Conversion is what returns the awaiting tool call; the child keeps running.
     assert.match(textOf(await pending), /sent to the background by the user/)
 
-    const stopped = await service.stop(live.id)
+    const stopped = await controlRequest(bus, { action: 'stop', id: live.id })
     assert.equal(stopped.ok, true)
     assert.equal(stopped.id, live.id)
-    const settled = await waitFor(
-        () => service.list().find(info => info.id === live.id && info.status === 'canceled'),
+    const settled = await waitForControlRow(
+        bus,
+        info => info.id === live.id && info.status === 'canceled',
         'the aborted row'
     )
     assert.deepEqual(settled.capabilities, [])
@@ -1121,8 +1207,7 @@ test('a spawn-time background run is background with only stop', async t => {
     const agentDir = tempAgentDir(t)
     seedAgent(agentDir)
     const fake = useFakePi(t, agentDir, { waitForRelease: true })
-    const { subagent } = await loadDispatch()
-    const service = controlService()
+    const { subagent, bus } = await loadDispatch()
 
     const result = await subagent.execute(
         'tool-call-background',
@@ -1134,19 +1219,17 @@ test('a spawn-time background run is background with only stop', async t => {
     const { asyncId } = result.details as { asyncId?: string }
     assert.ok(asyncId)
 
-    const info = await waitFor(
-        () => service.list().find(row => row.id === asyncId),
-        'the background row'
-    )
+    const info = await waitForControlRow(bus, row => row.id === asyncId, 'the background row')
     assert.equal(info.status, 'running')
     assert.equal(info.background, true)
     assert.deepEqual(info.capabilities, ['stop'])
 
-    const stopped = await service.stop(asyncId)
+    const stopped = await controlRequest(bus, { action: 'stop', id: asyncId })
     assert.equal(stopped.ok, true)
     fake.release()
-    await waitFor(
-        () => service.list().find(row => row.id === asyncId && row.status === 'canceled'),
+    await waitForControlRow(
+        bus,
+        row => row.id === asyncId && row.status === 'canceled',
         'the stopped background row'
     )
 })
@@ -1155,8 +1238,7 @@ test('stop replies running, never a terminal status it did not observe', async t
     const agentDir = tempAgentDir(t)
     seedAgent(agentDir)
     useFakePi(t, agentDir, { waitForRelease: true })
-    const { subagent } = await loadDispatch()
-    const service = controlService()
+    const { subagent, bus } = await loadDispatch()
 
     const pending = subagent.execute(
         'tool-call-stop-measure',
@@ -1165,12 +1247,13 @@ test('stop replies running, never a terminal status it did not observe', async t
         undefined,
         makeCtx(agentDir, 'print')
     )
-    const live = await waitFor(
-        () => service.list().find(info => info.status === 'running'),
+    const live = await waitForControlRow(
+        bus,
+        info => info.status === 'running',
         'the live registry row'
     )
 
-    const stopped = await service.stop(live.id)
+    const stopped = await controlRequest(bus, { action: 'stop', id: live.id })
     assert.equal(stopped.ok, true)
     // The registry still holds the row while the reply is built — unregistration
     // runs on the child's 'close' — so the reply carries that measurement and not
@@ -1181,69 +1264,69 @@ test('stop replies running, never a terminal status it did not observe', async t
     // The settlement arrives after the reply, which is exactly why the reply must
     // not pre-empt it.
     await pending
-    await waitFor(
-        () => service.list().find(info => info.id === live.id && info.status === 'canceled'),
+    await waitForControlRow(
+        bus,
+        info => info.id === live.id && info.status === 'canceled',
         'the aborted row'
     )
 })
 
-test('session shutdown retires the control service instead of serving the dead session', async t => {
+test('session_shutdown unsubscribes the control handler and a new session re-registers it', async t => {
     const agentDir = tempAgentDir(t)
     seedControlStore(agentDir)
     const { module } = await loadDispatch()
-    const handlers = initWithHandlers(module)
+    const { handlers, bus } = initWithHandlers(module)
     const start = handlers.get('session_start')
     assert.ok(start, 'the extension registered a session_start handler')
     // session_start alone scopes the listing; no tool call is needed.
     start({ type: 'session_start' }, makeCtx(agentDir))
-    const live = controlService()
-    assert.equal(live.list().length, 2, 'the session-scoped rows are listed while it lives')
+    const live = await controlList(bus)
+    assert.equal(live.length, 2, 'the session-scoped rows are listed while it lives')
 
     const shutdown = handlers.get('session_shutdown')
     assert.ok(shutdown, 'the extension registered a session_shutdown handler')
     shutdown()
 
-    // Replaced, not deleted: the symbol string is the published contract, so a
-    // version-1 service answers instead of the adapter reporting the extension
-    // as unloaded.
-    const retired = controlService()
-    assert.notEqual(retired, live)
-    assert.equal(retired.version, 1)
-    assert.deepEqual(retired.list(), [], 'no row of the dead session survives')
+    // Unsubscribed, not stubbed: a caller after shutdown gets no reply and treats
+    // its timeout as no_control_channel.
+    await assert.rejects(controlRequest(bus, { action: 'list' }, 100), /timed out/)
+    await assert.rejects(
+        controlRequest(bus, { action: 'stop', id: CONTROL_ABORTED_ID }, 100),
+        /timed out/
+    )
 
-    const stopped = await retired.stop(CONTROL_ABORTED_ID)
-    assert.equal(stopped.ok, false)
-    assert.equal(stopped.id, CONTROL_ABORTED_ID)
-    assert.match(stopped.reason ?? '', /session is shut down/)
-
-    const background = await retired.background(CONTROL_FOREIGN_ID)
-    assert.equal(background.ok, false)
-    assert.match(background.reason ?? '', /session is shut down/)
-
-    // The replacement session lists its own rows as soon as it starts.
+    // The replacement session starts with its own handler and lists its own rows.
     const next = initWithHandlers(module)
-    assert.deepEqual(controlService().list(), [], 'no session captured before session_start')
-    next.get('session_start')?.({ type: 'session_start' }, makeCtx(agentDir))
-    assert.equal(controlService().list().length, 2)
+    assert.deepEqual(
+        await controlList(next.bus),
+        [],
+        'no session captured before session_start'
+    )
+    next.handlers.get('session_start')?.({ type: 'session_start' }, makeCtx(agentDir))
+    assert.equal((await controlList(next.bus)).length, 2)
 })
 
-test("an older session shutdown does not retire a newer init's service", async t => {
+test("an older session shutdown does not retire a newer init's handler", async t => {
     tempAgentDir(t)
     const { module } = await loadDispatch()
-    const older = initWithHandlers(module)
-    initWithHandlers(module)
-    const newer = controlService()
+    const bus = createControlBus()
+    const older = initWithHandlers(module, bus)
+    const newer = initWithHandlers(module, bus)
+    const replies: unknown[] = []
+    const unsubscribe = bus.on(SUBAGENT_CONTROL_REPLY_CHANNEL, data => replies.push(data))
 
-    older.get('session_shutdown')?.()
-    assert.equal(controlService(), newer, 'the newer registration survives')
+    older.handlers.get('session_shutdown')?.()
+    const reply = await controlRequest(newer.bus, { action: 'list' })
+    assert.equal(reply.ok, true)
+    assert.equal(replies.length, 1, 'the newer registration survives alone')
+    unsubscribe()
 })
 
 test('a successful run lists as completed after it exits', async t => {
     const agentDir = tempAgentDir(t)
     seedAgent(agentDir)
     useFakePi(t, agentDir)
-    const { subagent } = await loadDispatch()
-    const service = controlService()
+    const { subagent, bus } = await loadDispatch()
 
     const result = await subagent.execute(
         'tool-call-control-success',
@@ -1254,7 +1337,7 @@ test('a successful run lists as completed after it exits', async t => {
     )
     assert.notEqual(result.isError, true)
     // Outcomes are scoped to this test's store, so the title identifies the run.
-    const rows = service.list().filter(info => info.title === 'finish me')
+    const rows = (await controlList(bus)).filter(info => info.title === 'finish me')
     assert.equal(rows.length, 1)
     const [row] = rows
     assert.ok(row, 'the success is still listed although its meta is gone')
@@ -1267,8 +1350,7 @@ test('a resume clears the previous outcome while the run is live again', async t
     const agentDir = tempAgentDir(t)
     seedAgent(agentDir)
     const fake = useFakePi(t, agentDir, { waitForRelease: true })
-    const { subagent } = await loadDispatch()
-    const service = controlService()
+    const { subagent, bus } = await loadDispatch()
 
     const spawned = await subagent.execute(
         'tool-call-resume-outcome',
@@ -1280,8 +1362,9 @@ test('a resume clears the previous outcome while the run is live again', async t
     const { asyncId } = spawned.details as { asyncId?: string }
     assert.ok(asyncId)
     fake.release()
-    await waitFor(
-        () => service.list().find(row => row.id === asyncId && row.status === 'completed'),
+    await waitForControlRow(
+        bus,
+        row => row.id === asyncId && row.status === 'completed',
         'the completed first run'
     )
 
@@ -1293,8 +1376,9 @@ test('a resume clears the previous outcome while the run is live again', async t
         undefined,
         makeCtx(agentDir, 'print')
     )
-    const live = await waitFor(
-        () => service.list().find(row => row.id === asyncId && row.status === 'running'),
+    const live = await waitForControlRow(
+        bus,
+        row => row.id === asyncId && row.status === 'running',
         'the resumed run listed as running, not as its old outcome'
     )
     assert.ok(live.capabilities.includes('stop'))
@@ -1306,8 +1390,7 @@ test('a settled run that has not exited lists as running with no capabilities', 
     const agentDir = tempAgentDir(t)
     seedAgent(agentDir)
     const fake = useFakePi(t, agentDir, { holdAfterSettle: true })
-    const { subagent } = await loadDispatch()
-    const service = controlService()
+    const { subagent, bus } = await loadDispatch()
 
     const result = await subagent.execute(
         'tool-call-settled-hold',
@@ -1318,17 +1401,19 @@ test('a settled run that has not exited lists as running with no capabilities', 
     )
     const { asyncId } = result.details as { asyncId?: string }
     assert.ok(asyncId)
-    const settled = await waitFor(
-        () => service.list().find(row => row.id === asyncId && row.capabilities.length === 0),
+    const settled = await waitForControlRow(
+        bus,
+        row => row.id === asyncId && row.capabilities.length === 0,
         'the settled row'
     )
     assert.equal(settled.status, 'running', 'no outcome until the process exits')
-    const stop = await service.stop(asyncId)
+    const stop = await controlRequest(bus, { action: 'stop', id: asyncId })
     assert.equal(stop.ok, false, 'a settled run is not operable')
 
     fake.releaseExit()
-    await waitFor(
-        () => service.list().find(row => row.id === asyncId && row.status === 'completed'),
+    await waitForControlRow(
+        bus,
+        row => row.id === asyncId && row.status === 'completed',
         'the outcome once the process exits'
     )
 })
@@ -1337,7 +1422,7 @@ test('outcomes survive a reload of the same session and go with a different one'
     const agentDir = tempAgentDir(t)
     seedAgent(agentDir)
     useFakePi(t, agentDir)
-    const { module, subagent } = await loadDispatch()
+    const { module, subagent, bus } = await loadDispatch()
     await subagent.execute(
         'tool-call-reload-outcome',
         { agent: 'worker', task: 'before reload' },
@@ -1345,38 +1430,38 @@ test('outcomes survive a reload of the same session and go with a different one'
         undefined,
         makeCtx(agentDir, 'print')
     )
-    const completed = () =>
-        controlService()
-            .list()
-            .filter(row => row.title === 'before reload' && row.status === 'completed')
-    assert.equal(completed().length, 1)
+    const completed = async () =>
+        (await controlList(bus)).filter(
+            row => row.title === 'before reload' && row.status === 'completed'
+        )
+    assert.equal((await completed()).length, 1)
 
     // /reload: shutdown, a fresh init, and session_start with the same session id.
-    const reloaded = initWithHandlers(module)
-    reloaded.get('session_start')?.({ type: 'session_start' }, makeCtx(agentDir))
+    const reloaded = initWithHandlers(module, bus)
+    reloaded.handlers.get('session_start')?.({ type: 'session_start' }, makeCtx(agentDir))
     assert.equal(
-        completed().length,
+        (await completed()).length,
         1,
         'a foreground success has no meta; the outcome is its record'
     )
 
-    const switched = initWithHandlers(module)
-    switched.get('session_start')?.(
+    const switched = initWithHandlers(module, bus)
+    switched.handlers.get('session_start')?.(
         { type: 'session_start' },
         {
             ...(makeCtx(agentDir) as Record<string, unknown>),
             sessionManager: { getSessionId: () => 'other-session' },
         }
     )
-    switched.get('session_start')?.({ type: 'session_start' }, makeCtx(agentDir))
-    assert.equal(completed().length, 0, 'switching sessions pruned the outcome')
+    switched.handlers.get('session_start')?.({ type: 'session_start' }, makeCtx(agentDir))
+    assert.equal((await completed()).length, 0, 'switching sessions pruned the outcome')
 })
 
 test('deleting a persisted run drops its recorded outcome', async t => {
     const agentDir = tempAgentDir(t)
     seedAgent(agentDir)
     useFakePi(t, agentDir, { exitCode: 1 })
-    const { module, subagent } = await loadDispatch()
+    const { module, subagent, bus } = await loadDispatch()
     const result = await subagent.execute(
         'tool-call-delete-outcome',
         { agent: 'worker', task: 'fail then delete' },
@@ -1386,18 +1471,11 @@ test('deleting a persisted run drops its recorded outcome', async t => {
     )
     const { results } = result.details as { results: Array<{ subagentId: string }> }
     const id = results[0].subagentId
-    assert.equal(
-        controlService()
-            .list()
-            .find(row => row.id === id)?.status,
-        'failed'
-    )
+    assert.equal((await controlList(bus)).find(row => row.id === id)?.status, 'failed')
 
     assert.equal(module.deletePersistedRunArtifacts(id), undefined)
     assert.equal(
-        controlService()
-            .list()
-            .find(row => row.id === id),
+        (await controlList(bus)).find(row => row.id === id),
         undefined,
         'no row for a run whose files are gone'
     )
@@ -1416,7 +1494,7 @@ test('a changed meta is re-read between polls', async t => {
         parentSessionId: 'test-session',
     }
     writeFileSync(metaPath, JSON.stringify(meta))
-    const { subagent } = await loadDispatch()
+    const { subagent, bus } = await loadDispatch()
     await subagent.execute(
         'capture-session',
         { agent: 'ghost', task: 'noop' },
@@ -1424,20 +1502,18 @@ test('a changed meta is re-read between polls', async t => {
         undefined,
         makeCtx(agentDir)
     )
-    const status = () =>
-        controlService()
-            .list()
-            .find(row => row.id === CONTROL_ABORTED_ID)?.status
-    assert.equal(status(), 'canceled', 'no outcome recorded yet')
+    const status = async () =>
+        (await controlList(bus)).find(row => row.id === CONTROL_ABORTED_ID)?.status
+    assert.equal(await status(), 'canceled', 'no outcome recorded yet')
 
     writeFileSync(metaPath, JSON.stringify({ ...meta, status: 'failed' }))
-    assert.equal(status(), 'failed')
+    assert.equal(await status(), 'failed')
 })
 
 test('a disk row is background only while a live owner runs it from a run directory', async t => {
     const agentDir = tempAgentDir(t)
     const dir = seedControlStore(agentDir)
-    const { subagent } = await loadDispatch()
+    const { subagent, bus } = await loadDispatch()
     await subagent.execute(
         'capture-session',
         { agent: 'ghost', task: 'noop' },
@@ -1445,21 +1521,17 @@ test('a disk row is background only while a live owner runs it from a run direct
         undefined,
         makeCtx(agentDir)
     )
-    const foreign = () =>
-        controlService()
-            .list()
-            .find(row => row.id === CONTROL_FOREIGN_ID)
-    assert.equal(foreign()?.background, false, 'live, but no run directory')
+    const foreign = async () =>
+        (await controlList(bus)).find(row => row.id === CONTROL_FOREIGN_ID)
+    assert.equal((await foreign())?.background, false, 'live, but no run directory')
 
     mkdirSync(join(dir, `${CONTROL_FOREIGN_ID}${ASYNC_DIR_SUFFIX}`))
-    assert.equal(foreign()?.background, true)
+    assert.equal((await foreign())?.background, true)
 
     // A run directory without a live owner is a finished run, not a background one.
     mkdirSync(join(dir, `${CONTROL_ABORTED_ID}${ASYNC_DIR_SUFFIX}`))
     assert.equal(
-        controlService()
-            .list()
-            .find(row => row.id === CONTROL_ABORTED_ID)?.background,
+        (await controlList(bus)).find(row => row.id === CONTROL_ABORTED_ID)?.background,
         false
     )
 })
@@ -1470,7 +1542,7 @@ test('list never deletes a stale pidfile; the retention sweep owns that cleanup'
     // A crashed parent's leftover: the pid names no process (macOS caps pids at 99999).
     const stalePid = join(dir, `${CONTROL_ABORTED_ID}.pid`)
     writeFileSync(stalePid, '999999\n')
-    const { subagent } = await loadDispatch()
+    const { subagent, bus } = await loadDispatch()
     await subagent.execute(
         'capture-session',
         { agent: 'ghost', task: 'noop' },
@@ -1479,9 +1551,7 @@ test('list never deletes a stale pidfile; the retention sweep owns that cleanup'
         makeCtx(agentDir)
     )
 
-    const aborted = controlService()
-        .list()
-        .find(info => info.id === CONTROL_ABORTED_ID)
+    const aborted = (await controlList(bus)).find(info => info.id === CONTROL_ABORTED_ID)
     assert.equal(aborted?.status, 'canceled', 'the dead pid does not make the run live')
     assert.ok(existsSync(stalePid), 'a read path must not delete')
 

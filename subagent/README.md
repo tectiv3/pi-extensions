@@ -464,7 +464,7 @@ returns at spawn time, so the `subagent-notify` entry is the only record of how 
 ended, and it survives in the parent transcript — which is what a consumer that started
 after the run finished has to read. Children die with the pi process that spawned them,
 so no live channel needs to outlive it. A live consumer in the same process uses the
-[control service](#programmatic-control-service) instead.
+[control channel](#programmatic-control-service) instead.
 
 Two behaviours a consumer must tolerate:
 
@@ -489,17 +489,28 @@ paths (the control listing, inspect, the status tile) never delete anything.
 
 ### Programmatic control service
 
-An in-process controller (Paseo's runtime bridge) drives runs without an LLM turn through a
-service published on `globalThis[Symbol.for('pi-extensions:subagent:control')]`. The symbol
-string is the contract and stays stable; `version` is `1`.
+An in-process controller (Paseo's runtime bridge) drives runs without an LLM turn through
+correlated request/reply events on pi's shared `pi.events` EventBus (one bus per
+ResourceLoader, shared by every extension). Channel names and payload types live in
+`../paseo-control.ts`.
+
+- request channel: `paseo:subagent:control`
+- reply channel: `paseo:subagent:control:reply`
 
 ```ts
-interface SubagentControlService {
-    version: 1
-    list(): SubagentControlInfo[]
-    stop(id: string): Promise<SubagentControlResult>
-    background(id: string): Promise<SubagentControlResult>
-}
+type SubagentControlRequest =
+    | { requestId: string; action: 'list' }
+    | { requestId: string; action: 'stop' | 'background'; id: string }
+
+type SubagentControlReply =
+    | { requestId: string; ok: true; runs: SubagentControlInfo[] }
+    | {
+          requestId: string
+          ok: true
+          id: string
+          status: 'running' | 'completed' | 'failed' | 'canceled'
+      }
+    | { requestId: string; ok: false; id: string; reason: string }
 
 interface SubagentControlInfo {
     id: string // full run id
@@ -510,14 +521,20 @@ interface SubagentControlInfo {
     sessionFile?: string // the run's transcript, when one exists on disk
     title?: string // task preview
 }
-
-type SubagentControlResult =
-    | { ok: true; id: string; status: 'running' | 'completed' | 'failed' | 'canceled' }
-    | { ok: false; id: string; reason: string }
 ```
 
-`list()` is scoped to the current pi session (captured on `session_start`) and merges three
-sources, later ones winning:
+Every reply echoes the request's `requestId`. The handler is registered at extension load
+and ensured on `session_start` (idempotent: a repeated `session_start` adds no second
+handler), and unsubscribed on `session_shutdown`. A request after shutdown — or before the
+extension is loaded — therefore gets no reply; the caller's timeout is what the bridge maps
+to `no_control_channel`, while a live service's own refusals are codeless
+`{ ok: false, id, reason }`. A payload without a string `requestId` is ignored; an unknown
+action replies `{ ok: false, id, reason: 'Pi subagent control does not support <action>' }`.
+The handler never throws out of the event bus: an internal error becomes an `{ ok: false,
+reason }` reply.
+
+`list` returns `runs` scoped to the current pi session (captured on `session_start`) and
+merges three sources, later ones winning:
 
 1. `<id>.meta` sidecars whose `parentSessionId` is this session. A live `<id>.pid` reads as
    `running`; otherwise the recorded outcome maps `succeeded → completed`,
@@ -542,20 +559,12 @@ and has not settled, `background` additionally only on a foreground single-mode 
 converted (the manager view's `b` key gates). Rows owned by another process, or finished,
 advertise none.
 
-`stop(id)` and `background(id)` take the exact full run id; an empty id or a short-id
+`stop` and `background` requests take the exact full run id; an empty id or a short-id
 suffix is refused rather than resolved (the `/subagents` command and the tools accept
-suffixes, the control service does not). A success replies `status: 'running'`: abort is
+suffixes, the control channel does not). A success replies `status: 'running'`: abort is
 asynchronous (SIGTERM, then SIGKILL) and conversion keeps the run going, so the terminal
-status is `list()`'s to report once the exit lands. Every failure, including an internal
-error, is `{ ok: false, reason }`; neither call throws.
-
-On `session_shutdown` the service is replaced, not deleted, by a stub whose `list()`
-returns `[]` and whose operations refuse with `session is shut down` — a missing symbol
-would claim the extension is not loaded. Shutdown only replaces the instance its own init
-published. That guards the symbol, not the session: the registry, the session id and the
-running children are module state for the one session a process serves, and shutdown
-resets them regardless. pi always shuts a session down before the next init, so the guard
-only matters for an out-of-order shutdown.
+status is `list`'s to report once the exit lands. Every failure, including an internal
+error, is `{ ok: false, id, reason }`; no request throws out of the handler.
 
 The disk half costs one `readdir`, one `stat` per `.meta` (parsed again only when its
 mtime or size changed), and one pid read and liveness probe per pidfile, on every poll.

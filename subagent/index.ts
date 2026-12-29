@@ -69,6 +69,15 @@ import {
     currentSessionEpoch,
     isCurrentSessionRun,
 } from './session-epoch.ts'
+import {
+    SUBAGENT_CONTROL_REPLY_CHANNEL,
+    SUBAGENT_CONTROL_REQUEST_CHANNEL,
+    type SubagentCapability,
+    type SubagentControlInfo,
+    type SubagentControlReply,
+    type SubagentControlResult,
+    type SubagentControlStatus,
+} from '../paseo-control.ts'
 
 // A child turn is stdio-silent until the model emits its first token. Local
 // LLM providers can take >120s to reach that token on a large context or a
@@ -3795,32 +3804,17 @@ const SubagentSteerParams = Type.Object({
 
 // ── Programmatic control service ─────────────────────────────────────
 //
-// Paseo's in-process runtime bridge reads this off globalThis and drives the
-// same internals the manager view does (its `x` and `b` keys), without an LLM
-// turn. The symbol key is the contract: keep its string stable, and derive
-// every capability from state this module already owns.
+// Paseo's in-process runtime bridge drives the same internals the manager view
+// does (its `x` and `b` keys) without an LLM turn, through correlated
+// request/reply on pi.events. Channel names and payload types live in
+// ../paseo-control.ts; capabilities derive from state this module already owns.
 
-export const SUBAGENT_CONTROL_SYMBOL = Symbol.for('pi-extensions:subagent:control')
-
-export type SubagentCapability = 'stop' | 'background'
-
-export type SubagentControlStatus = 'running' | 'completed' | 'failed' | 'canceled'
-
-export interface SubagentControlInfo {
-    id: string
-    agent?: string
-    status: SubagentControlStatus
-    /** Running detached from its spawner (spawn-time or runtime background). */
-    background: boolean
-    capabilities: SubagentCapability[]
-    /** The run's transcript, when one exists on disk. */
-    sessionFile?: string
-    title?: string
-}
-
-export type SubagentControlResult =
-    | { ok: true; id: string; status: SubagentControlStatus }
-    | { ok: false; id: string; reason: string }
+export type {
+    SubagentCapability,
+    SubagentControlInfo,
+    SubagentControlResult,
+    SubagentControlStatus,
+} from '../paseo-control.ts'
 
 export interface SubagentControlService {
     version: 1
@@ -4160,49 +4154,117 @@ function createSubagentControlService(): SubagentControlService {
     }
 }
 
-const CONTROL_SESSION_SHUT_DOWN = 'subagent control is unavailable: the session is shut down'
-
-// A caller that arrives after session_shutdown must not read the dead session's
-// rows or reach a service whose registry, notify queue and ctx are gone. The
-// symbol is replaced rather than deleted: its string is the published contract,
-// and a version-1 service that reports no runs says "this session is over"
-// where a missing symbol would claim the extension is not loaded.
-function createShutDownControlService(): SubagentControlService {
-    const refuse = async (id: string): Promise<SubagentControlResult> => ({
-        ok: false,
-        id,
-        reason: CONTROL_SESSION_SHUT_DOWN,
-    })
-    return { version: 1, list: () => [], stop: refuse, background: refuse }
+function isControlRecord(value: unknown): value is Record<string, unknown> {
+    return typeof value === 'object' && value !== null
 }
 
-function controlServiceHolder(): Record<symbol, SubagentControlService | undefined> {
-    return globalThis as unknown as Record<symbol, SubagentControlService | undefined>
-}
-
-function publishSubagentControlService(service: SubagentControlService): void {
+function emitSubagentControlReply(bus: EventBus, reply: SubagentControlReply): void {
     try {
-        controlServiceHolder()[SUBAGENT_CONTROL_SYMBOL] = service
+        bus.emit(SUBAGENT_CONTROL_REPLY_CHANNEL, reply)
+    } catch (error) {
+        subagentDebugLog(`[subagent:control] reply failed: ${controlFailureReason(error)}`)
+    }
+}
+
+async function handleSubagentControlRequest(
+    bus: EventBus,
+    service: SubagentControlService,
+    data: unknown
+): Promise<void> {
+    if (!isControlRecord(data)) return
+    const requestId = data.requestId
+    if (typeof requestId !== 'string' || requestId.length === 0) return
+    const action = data.action
+    const id = typeof data.id === 'string' ? data.id : ''
+    try {
+        if (action === 'list') {
+            const runs = service.list()
+            emitSubagentControlReply(bus, { requestId, ok: true, runs })
+            return
+        }
+        if (action !== 'stop' && action !== 'background') {
+            emitSubagentControlReply(bus, {
+                requestId,
+                ok: false,
+                id,
+                reason: `Pi subagent control does not support ${String(action)}`,
+            })
+            return
+        }
+        const result =
+            action === 'stop' ? await service.stop(id) : await service.background(id)
+        if ('reason' in result) {
+            emitSubagentControlReply(bus, {
+                requestId,
+                ok: false,
+                id: result.id,
+                reason: result.reason,
+            })
+            return
+        }
+        emitSubagentControlReply(bus, {
+            requestId,
+            ok: true,
+            id: result.id,
+            status: result.status,
+        })
+    } catch (error) {
+        emitSubagentControlReply(bus, {
+            requestId,
+            ok: false,
+            id: action === 'list' ? '' : id,
+            reason: controlFailureReason(error),
+        })
+    }
+}
+
+const controlSubscriptions = new WeakMap<EventBus, () => void>()
+
+function subscribeSubagentControl(
+    bus: EventBus,
+    service: SubagentControlService
+): (() => void) | undefined {
+    controlSubscriptions.get(bus)?.()
+    let unsubscribe: (() => void) | undefined
+    try {
+        unsubscribe = bus.on(SUBAGENT_CONTROL_REQUEST_CHANNEL, data => {
+            void handleSubagentControlRequest(bus, service, data)
+        })
     } catch (error) {
         subagentDebugLog(
             `[subagent:control] registration failed: ${controlFailureReason(error)}`
         )
+        return undefined
     }
-}
-
-// Best-effort by construction: an init that throws takes the extension down,
-// and the controller can survive without the service. A re-init replaces the
-// previous registration; the returned instance is what this init may retire.
-function registerSubagentControlService(): SubagentControlService {
-    const service = createSubagentControlService()
-    publishSubagentControlService(service)
-    return service
+    const detach = () => {
+        if (controlSubscriptions.get(bus) === detach) controlSubscriptions.delete(bus)
+        try {
+            unsubscribe?.()
+        } catch (error) {
+            subagentDebugLog(
+                `[subagent:control] unregistration failed: ${controlFailureReason(error)}`
+            )
+        }
+    }
+    controlSubscriptions.set(bus, detach)
+    return detach
 }
 
 export default function (pi: ExtensionAPI) {
-    const ownControlService = registerSubagentControlService()
     eventBus = pi.events
     latestPi = pi
+    const controlService = createSubagentControlService()
+    let unsubscribeControl: (() => void) | undefined
+    const attachControl = () => {
+        if (unsubscribeControl) return
+        unsubscribeControl = subscribeSubagentControl(pi.events, controlService)
+    }
+    const detachControl = () => {
+        const drop = unsubscribeControl
+        unsubscribeControl = undefined
+        drop?.()
+    }
+    attachControl()
     scheduleAsyncRetentionSweep()
     if (entryRendererPi !== pi) {
         // Text wraps the lines to the terminal width: the main screen throws on
@@ -4219,6 +4281,7 @@ export default function (pi: ExtensionAPI) {
     // resets session state: killed children belong to the session going away,
     // and their epoch-stale settlements must not notify into the new one.
     pi.on('session_shutdown', () => {
+        detachControl()
         advanceSessionEpoch()
         if (notifyDrainTimer) {
             clearTimeout(notifyDrainTimer)
@@ -4249,19 +4312,14 @@ export default function (pi: ExtensionAPI) {
             entry.abort()
         }
         activeSubagents.clear()
-        // Only the published symbol is guarded here: the state above is module
-        // scope, one session per process, and is reset regardless. The host always
-        // shuts the old session down before the next init, so this only stops a
-        // late, out-of-order shutdown from replacing a newer service with the stub.
-        if (controlServiceHolder()[SUBAGENT_CONTROL_SYMBOL] === ownControlService) {
-            publishSubagentControlService(createShutDownControlService())
-        }
     })
 
     // The control listing is session-scoped, and shutdown clears the id: without
     // this capture the replacement session lists nothing until the model happens
-    // to call a subagent tool.
+    // to call a subagent tool. session_start also re-subscribes after shutdown
+    // unsubscribed the handler; attachControl is a no-op when still attached.
     pi.on('session_start', (_event, ctx) => {
+        attachControl()
         capturePiSessionId(ctx)
         pruneSettledRunOutcomes(currentPiSessionId)
     })

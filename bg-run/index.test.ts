@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict'
 import { registerHooks } from 'node:module'
 import { afterEach, test } from 'node:test'
-import type { BgRunControlService } from './index.ts'
+import {
+    BG_RUN_CONTROL_REPLY_CHANNEL,
+    BG_RUN_CONTROL_REQUEST_CHANNEL,
+} from '../paseo-control.ts'
 
 // pi provides typebox at runtime; the tools' schemas are not under test.
 const HOST_STUB = 'export const Type = new Proxy({}, { get: () => () => ({}) })'
@@ -20,7 +23,6 @@ registerHooks({
 
 // Loaded after the hook is in place; a static import would resolve typebox first.
 const loadExtension = () => import('./index.ts')
-const BG_RUN_CONTROL_KEY = Symbol.for('pi-extensions:bg-run:control')
 
 interface RegisteredTool {
     name: string
@@ -51,12 +53,71 @@ interface SentMessage {
     options?: { deliverAs?: string; triggerTurn?: boolean }
 }
 
+interface ControlBus {
+    emit(channel: string, data: unknown): void
+    on(channel: string, handler: (data: unknown) => void): () => void
+}
+
+function createControlBus(): ControlBus {
+    const handlers = new Map<string, Set<(data: unknown) => void>>()
+    return {
+        emit(channel, data) {
+            for (const handler of [...(handlers.get(channel) ?? [])]) handler(data)
+        },
+        on(channel, handler) {
+            let set = handlers.get(channel)
+            if (!set) {
+                set = new Set()
+                handlers.set(channel, set)
+            }
+            set.add(handler)
+            return () => {
+                set.delete(handler)
+                if (set.size === 0 && handlers.get(channel) === set) handlers.delete(channel)
+            }
+        },
+    }
+}
+
+type ControlReply = { requestId: string; ok: boolean; [key: string]: unknown }
+
+let nextRequestId = 0
+
+function controlRequest(
+    bus: ControlBus,
+    payload: Record<string, unknown>,
+    timeoutMs = 2000
+): Promise<ControlReply> {
+    const requestId = `req-${++nextRequestId}`
+    return new Promise((resolve, reject) => {
+        let settled = false
+        let unsubscribe = () => {}
+        const timer = setTimeout(() => {
+            if (settled) return
+            settled = true
+            unsubscribe()
+            reject(new Error(`timed out waiting for ${String(payload.action)} reply`))
+        }, timeoutMs)
+        unsubscribe = bus.on(BG_RUN_CONTROL_REPLY_CHANNEL, data => {
+            if (settled || typeof data !== 'object' || data === null) return
+            const reply = data as Record<string, unknown>
+            if (reply.requestId !== requestId) return
+            settled = true
+            clearTimeout(timer)
+            unsubscribe()
+            resolve(reply as ControlReply)
+        })
+        bus.emit(BG_RUN_CONTROL_REQUEST_CHANNEL, { ...payload, requestId })
+    })
+}
+
 async function createPi() {
     // Node resolves this module as ESM; tsc, under CommonJS, types the default one level deeper.
     const bgRun = (await loadExtension()).default as unknown as (pi: never) => void
     const tools = new Map<string, RegisteredTool>()
     const handlers = new Map<string, (event: unknown, ctx: unknown) => unknown>()
     const sent: SentMessage[] = []
+    const bus = createControlBus()
     const pi = {
         registerTool: (tool: RegisteredTool) => tools.set(tool.name, tool),
         registerCommand: () => undefined,
@@ -64,19 +125,18 @@ async function createPi() {
             handlers.set(event, handler),
         sendMessage: (message: SentMessage['message'], options?: SentMessage['options']) =>
             sent.push({ message, options }),
+        events: bus,
     }
     bgRun(pi as never)
-    const service = (globalThis as Record<symbol, unknown>)[
-        BG_RUN_CONTROL_KEY
-    ] as BgRunControlService
     return {
         tools,
         sent,
-        service,
+        bus,
         start: () => handlers.get('session_start')?.({}, {}),
         shutdown: () => handlers.get('session_shutdown')?.({}, {}),
         run: (command: string, label?: string) =>
             tools.get('bg_run')!.execute('call', { command, label }),
+        list: () => tools.get('bg_list')!.execute('call', {}),
     }
 }
 
@@ -91,7 +151,6 @@ async function until(check: () => boolean, ms = 3000): Promise<void> {
 const sessions: Array<Awaited<ReturnType<typeof createPi>>> = []
 afterEach(async () => {
     await Promise.all(sessions.splice(0).map(session => session.shutdown()))
-    delete (globalThis as Record<symbol, unknown>)[BG_RUN_CONTROL_KEY]
 })
 
 async function session() {
@@ -100,39 +159,62 @@ async function session() {
     return created
 }
 
-test('the service lists this session’s jobs and notifies subscribers', async () => {
+test('control stop request stops this session’s job and replies with its settled status', async () => {
     const pi = await session()
-    assert.deepEqual(pi.service.list(), [])
     await pi.start()
-    let changes = 0
-    const unsubscribe = pi.service.subscribe(() => {
-        changes += 1
-    })
     await pi.run('sleep 60', 'napper')
+    const before = await pi.list()
+    assert.match(before.content[0].text, /\[bg_1\] napper — running/)
 
-    const [job] = pi.service.list()
-    assert.equal(job.id, 'bg_1')
-    assert.equal(job.label, 'napper')
-    assert.equal(job.command, 'sleep 60')
-    assert.equal(job.status, 'running')
-    assert.deepEqual(job.capabilities, ['stop'])
-    assert.equal(changes, 1)
+    const stopped = await controlRequest(pi.bus, { action: 'stop', id: 'bg_1' })
+    assert.equal(stopped.ok, true)
+    assert.equal(stopped.id, 'bg_1')
+    assert.equal(stopped.status, 'killed')
 
-    const stopped = await pi.service.stop('bg_1')
-    assert.deepEqual(stopped, { ok: true, id: 'bg_1', status: 'killed' })
-    assert.equal(pi.service.list()[0].capabilities.length, 0)
-    unsubscribe()
-    assert.equal(changes, 2)
+    const after = await pi.list()
+    assert.match(after.content[0].text, /\[bg_1\] napper — killed/)
 })
 
-test('a throwing subscriber does not break job bookkeeping', async () => {
+test('control requests validate payloads and refuse unknown jobs without throwing', async () => {
     const pi = await session()
     await pi.start()
-    pi.service.subscribe(() => {
-        throw new Error('bad subscriber')
-    })
-    await pi.run('true')
-    await until(() => pi.service.list()[0]?.status === 'completed')
+
+    const unknown = await controlRequest(pi.bus, { action: 'stop', id: 'bg_9' })
+    assert.equal(unknown.ok, false)
+    assert.equal(unknown.id, 'bg_9')
+    assert.match(String(unknown.reason), /not found/)
+
+    const missing = await controlRequest(pi.bus, { action: 'stop' })
+    assert.equal(missing.ok, false)
+    assert.equal(missing.id, '')
+    assert.match(String(missing.reason), /not found/)
+
+    const unsupported = await controlRequest(pi.bus, { action: 'list' })
+    assert.equal(unsupported.ok, false)
+    assert.equal(unsupported.id, '')
+    assert.match(String(unsupported.reason), /does not support list/)
+
+    const rawReplies: unknown[] = []
+    const off = pi.bus.on(BG_RUN_CONTROL_REPLY_CHANNEL, data => rawReplies.push(data))
+    pi.bus.emit(BG_RUN_CONTROL_REQUEST_CHANNEL, { action: 'stop', id: 'bg_1' })
+    await new Promise(resolve => setTimeout(resolve, 20))
+    off()
+    assert.equal(rawReplies.length, 0, 'a payload without a requestId gets no reply')
+})
+
+test('a session_start re-registration keeps one control handler', async () => {
+    const pi = await session()
+    await pi.start()
+    await pi.start()
+    await pi.run('sleep 60')
+
+    const replies: unknown[] = []
+    const unsubscribe = pi.bus.on(BG_RUN_CONTROL_REPLY_CHANNEL, data => replies.push(data))
+    const stopped = await controlRequest(pi.bus, { action: 'stop', id: 'bg_1' })
+    assert.equal(stopped.ok, true)
+    await new Promise(resolve => setTimeout(resolve, 20))
+    unsubscribe()
+    assert.equal(replies.length, 1, 'one request produces one reply')
 })
 
 test('jobs that finish together wake the agent once; killed jobs do not wake it', async () => {
@@ -181,31 +263,38 @@ test('jobs that finish together wake the agent once; killed jobs do not wake it'
     assert.equal(failed?.exitCode, 2)
     assert.match(failed?.logPath ?? '', /bg_2\.log$/)
 
-    await pi.service.stop('bg_3')
+    const stopped = await controlRequest(pi.bus, { action: 'stop', id: 'bg_3' })
+    assert.equal(stopped.ok, true)
     await new Promise(resolve => setTimeout(resolve, 150))
     assert.equal(pi.sent.length, 1)
 })
 
-test('after session_shutdown the jobs are stopped, the list is empty and stop is refused', async () => {
+test('after session_shutdown the control handler is unsubscribed and stop requests get no reply', async () => {
     const pi = await session()
     await pi.start()
     await pi.run('sleep 60')
     await pi.shutdown()
-    assert.deepEqual(pi.service.list(), [])
-    const refused = await pi.service.stop('bg_1')
-    assert.equal(refused.ok, false)
+    await assert.rejects(
+        controlRequest(pi.bus, { action: 'stop', id: 'bg_1' }, 100),
+        /timed out/
+    )
+    await assert.rejects(pi.list(), /no active session/)
     assert.equal(pi.sent.length, 0)
 })
 
-test('a new session starts with fresh ids and no inherited jobs', async () => {
+test('a new session starts with fresh ids, no inherited jobs and a re-registered control handler', async () => {
     const pi = await session()
     await pi.start()
     await pi.run('sleep 60')
     await pi.shutdown()
     await pi.start()
-    assert.deepEqual(pi.service.list(), [])
-    const started = await pi.run('true')
+    const empty = await pi.list()
+    assert.equal(empty.content[0].text, 'No background jobs. Use bg_run to start one.')
+    const started = await pi.run('sleep 60')
     assert.match(started.content[0].text, /bg_1/)
+    const stopped = await controlRequest(pi.bus, { action: 'stop', id: 'bg_1' })
+    assert.equal(stopped.ok, true)
+    assert.equal(stopped.status, 'killed')
 })
 
 test('re-running the extension factory does not add exit listeners', async () => {

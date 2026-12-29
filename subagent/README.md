@@ -13,7 +13,7 @@ Delegate tasks to specialized subagents with isolated context windows.
 - **Resume**: Continue a persisted run in the same conversation (`resume: "<id or unique suffix>"`, single mode)
 - **Recoverable abort**: Interrupting the parent returns an error tool result with partial output, not an exception
 - **Steering**: `subagent_steer { id, message }` queues a correction for a running foreground or background run; it is delivered at the child's next turn boundary, never as an interruption (see [Steering a running run](#steering-a-running-run-subagent_steer))
-- **Background runs (default)**: a single-mode call with `background` omitted or `true` returns immediately, leaving the child running; completion is delivered as a notification and fetched with `subagent_collect`. Pass `background: false` for a foreground run that waits for the result. A running foreground single run can also be converted mid-flight from `/subagents` (`b`)
+- **Background runs**: every interactive single-mode call returns immediately, leaving the child running; completion is delivered as a notification and fetched with `subagent_collect`. A running foreground single run can also be converted mid-flight from `/subagents` (`b`)
 - **Running-subagents footer**: the pi footer shows live running subagents (`⏳ <n>: <agent> <id> <elapsed> <turns>t ↓<output>`, elapsed refreshed every 10s, counters per turn)
 
 ## Structure
@@ -96,9 +96,8 @@ Each step is a separate `subagent` call: run one, then pass its result in the ne
 
 | Mode | Parameter | Description |
 |------|-----------|-------------|
-| Single | `{ agent, task, resume? }` | One agent, one task; `resume` continues a persisted run, and there `agent` is optional (the run's recorded agent is used). Runs in the background by default |
-| Foreground single | `{ agent, task, background: false }` | Waits for the result; the tool call blocks until the child settles |
-| Background single | `{ agent, task }` or `background: true` | Returns immediately; result delivered by notification, fetched via subagent_collect |
+| Single | `{ agent, task, resume? }` | One agent, one task; `resume` continues a persisted run, and there `agent` is optional (the run's recorded agent is used). Returns immediately; result delivered by notification, fetched via subagent_collect |
+| Foreground single (print mode) | `{ agent, task }` | Print mode only: waits for the result; the tool call blocks until the child settles |
 
 The extension also registers the `subagent_inspect`, `subagent_collect`, and
 `subagent_steer` tools and the `/subagents` command — see
@@ -336,7 +335,7 @@ rather than trying to steer a finished run.
 Opens the interactive manager view (TUI): RUNNING rows — short id (last 8 characters),
 agent, elapsed time, a `bg` badge on runtime-backgrounded runs — above PERSISTED rows
 (status). Keys on a running row: `Enter/a` attach, `b` background (foreground,
-`background: false` single-mode runs only — see [Runtime backgrounding](#runtime-backgrounding)), `x` abort,
+single-mode runs only — see [Runtime backgrounding](#runtime-backgrounding)), `x` abort,
 `i` inspect; on a persisted row: `Enter/r` resume, `d` delete, `i` inspect; `Esc/q`
 closes. Print mode keeps the plain text report.
 
@@ -369,11 +368,10 @@ tool calls formatted like the parent TUI, tool output truncated (200 chars). Str
 
 ## Background Runs
 
-`subagent { agent, task }` — `background` omitted, or `background: true` — spawns a single
-run detached from the parent tool call and returns immediately with the spawn text (short
-id, task preview, and the full id plus `subagent_collect` / `subagent_inspect` hints).
-The child keeps running. This is the default for single mode; `background: false` opts
-into a foreground run that waits for the result.
+`subagent { agent, task }` spawns a single run detached from the parent tool call and
+returns immediately with the spawn text (short id, task preview, and the full id plus
+`subagent_collect` / `subagent_inspect` hints). The child keeps running. This is the only
+shape for interactive calls: there is no per-call foreground toggle.
 
 - **Print mode is always foreground** — `ctx.mode === 'print'` forces foreground because
   the parent exits before a detached child could settle. There is no notification
@@ -390,9 +388,8 @@ into a foreground run that waits for the result.
   closes the dialog at that deadline instead.
 - **Concurrency** is unchanged — there is no separate cap, and background and foreground
   runs coexist.
-- **Backgrounded resume** — a `resume` call runs in the background unless it passes
-  `background: false`; either way the resumed run stores (background) or returns
-  (foreground) a fresh result at settlement.
+- **Backgrounded resume** — a `resume` call runs in the background; either way the resumed
+  run stores (background) or returns (foreground) a fresh result at settlement.
 - **Id supersession** — spawning a run whose id has an uncollected background result
   deletes the stale entry at registration, so `subagent_collect` on a re-running id reports
   "still running" rather than the stale result.
@@ -676,7 +673,7 @@ resume hint:
   replacement (`/new`, `/resume`, `/fork`, `/reload`); live runs are SIGTERM'd on session
   teardown
 - **L6 — runtime backgrounding is foreground-only**: the manager's `b` key converts an
-  awaiting `background: false` single run, nothing else
+  awaiting foreground single run, nothing else
 - **L7 — `subagent_collect` is process-scoped**: persisted runs from other sessions use
   `subagent_inspect` / `/subagents resume`
 - **L8 — no parent auto-cancel for relayed questions**: a backgrounded child blocked on a

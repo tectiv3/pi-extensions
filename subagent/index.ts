@@ -363,7 +363,7 @@ interface ActiveSubagent {
     // The run's own abort source. Background runs have no parent signal, so
     // without this their only kill path was a bare SIGTERM with no escalation.
     abort: () => void
-    // Spawn-time background (the tool's `background: true`): detached from the
+    // Spawn-time background (the tool's default): detached from the
     // tool call from the first frame, so there is nothing to convert later.
     spawnBackground: boolean
     // Runtime backgrounding (docs/plans/subagent-runtime-background.md): the
@@ -3540,10 +3540,7 @@ async function openSubagentsManager(ctx: ExtensionContext): Promise<void> {
                 }
                 const short = shortSubagentId(row.id)
                 if (!row.entry.backgroundize) {
-                    showNotice(
-                        'background applies to foreground single-mode runs only (background: false)',
-                        true
-                    )
+                    showNotice('background applies to foreground single-mode runs only', true)
                     return
                 }
                 if (row.entry.runtimeBackgrounded) {
@@ -3764,17 +3761,6 @@ const SubagentParams = Type.Object(
                     'Id (exact or unique suffix) of a persisted subagent run to resume',
             })
         ),
-        background: Type.Optional(
-            Type.Boolean({
-                description:
-                    'Default: true. Returns immediately; the child keeps running detached from parent Escape. ' +
-                    'Completion arrives as a notification; fetch the result via subagent_collect { id }. ' +
-                    'background: false opts into a foreground run that waits for the result in this turn. ' +
-                    'Print mode always runs foreground. ' +
-                    'Do NOT wait for a background run: end your turn with a summary. Sleeping or polling only adds delay ' +
-                    'on top of the notification, and subagent_collect on a running run returns immediately by design.',
-            })
-        ),
         agentScope: Type.Optional(AgentScopeSchema),
         cwd: Type.Optional(
             Type.String({
@@ -3858,7 +3844,7 @@ function controlStatusForOutcome(status: unknown): SubagentControlStatus {
 }
 
 const CONTROL_BACKGROUND_NOT_AVAILABLE =
-    'background applies to foreground single-mode runs only (background: false)'
+    'background applies to foreground single-mode runs only'
 
 interface ControlRunFacts {
     id: string
@@ -4289,7 +4275,7 @@ export default function (pi: ExtensionAPI) {
                 "(agent is optional there: it defaults to the run's recorded agent, and must match if given).",
             `Default agent scope is "user" (from ${path.join(getAgentDir(), 'agents')}).`,
             `To enable project-local agents in ${CONFIG_DIR_NAME}/agents, set agentScope: "both" (or "project").`,
-            'Background: the default. A call with `background` omitted or true returns immediately; the child keeps running and completion is reported via notification; fetch results with subagent_collect. Pass background: false to wait for the result in this turn. Print mode always runs foreground. Do not wait or poll on a background run: end your turn, and the completion notification starts the next one.',
+            'Runs detached: the call returns immediately; the child keeps running and completion is reported via notification; fetch results with subagent_collect. Print mode always runs foreground. Do not wait or poll on a background run: end your turn, and the completion notification starts the next one.',
             'Model: model: "provider/model-id" overrides the agent file pin and the parent session default for that dispatch.',
         ].join(' '),
         parameters: SubagentParams,
@@ -4353,10 +4339,9 @@ export default function (pi: ExtensionAPI) {
                 }
             }
 
-            // Background is the default; only an explicit `background: false` asks for a
-            // foreground run. Print mode exits the parent before a detached child could
-            // settle, so it forces foreground rather than erroring on the param.
-            const background = params.background !== false && ctx.mode !== 'print'
+            // Print mode exits the parent before a detached child could settle, so it
+            // forces foreground; interactive calls always spawn detached.
+            const background = ctx.mode !== 'print'
             if (params.model !== undefined && params.model.trim() === '') {
                 return {
                     content: [

@@ -150,11 +150,11 @@ function tempAgentDir(t: TestContext): string {
     return dir
 }
 
-function makeCtx(cwd: string): unknown {
+function makeCtx(cwd: string, mode = 'rpc'): unknown {
     return {
         cwd,
         hasUI: false,
-        mode: 'rpc',
+        mode,
         isProjectTrusted: () => true,
         model: undefined,
         thinkingLevel: undefined,
@@ -169,10 +169,14 @@ function textOf(result: ToolResult): string {
     return first.text ?? ''
 }
 
-async function execute(t: TestContext, params: Record<string, unknown>): Promise<ToolResult> {
+async function execute(
+    t: TestContext,
+    params: Record<string, unknown>,
+    mode = 'rpc'
+): Promise<ToolResult> {
     const { subagent } = await loadDispatch()
     const cwd = tempAgentDir(t)
-    return subagent.execute('tool-call-1', params, undefined, undefined, makeCtx(cwd))
+    return subagent.execute('tool-call-1', params, undefined, undefined, makeCtx(cwd, mode))
 }
 
 function spawnArtifacts(t: TestContext, subagentId: string): void {
@@ -234,7 +238,7 @@ test('an unknown agent in a background dispatch is a failed call', async t => {
 })
 
 test('an unknown agent in a foreground dispatch is a failed call', async t => {
-    const result = await execute(t, { agent: 'ghost', task: 'do it', background: false })
+    const result = await execute(t, { agent: 'ghost', task: 'do it' }, 'print')
 
     assert.equal(result.isError, true)
     assert.match(
@@ -520,10 +524,10 @@ test('a foreground spawn keeps the legacy path and deletes transcript and meta o
 
     const result = await subagent.execute(
         'tool-call-1',
-        { agent: 'worker', task: 'do it', background: false },
+        { agent: 'worker', task: 'do it' },
         undefined,
         undefined,
-        makeCtx(agentDir)
+        makeCtx(agentDir, 'print')
     )
     const details = result.details as {
         asyncId?: string
@@ -566,10 +570,10 @@ test('resume refuses a run whose transcript is gone', async t => {
 
     const result = await subagent.execute(
         'tool-call-1',
-        { agent: 'worker', task: 'continue', resume: RESUME_ID, background: false },
+        { agent: 'worker', task: 'continue', resume: RESUME_ID },
         undefined,
         undefined,
-        makeCtx(agentDir)
+        makeCtx(agentDir, 'print')
     )
     const text = textOf(result)
     assert.equal(result.isError, true)
@@ -595,10 +599,10 @@ test('resume refuses a run the retention sweep deleted', async t => {
     const { subagent } = await loadDispatch()
     const result = await subagent.execute(
         'tool-call-1',
-        { agent: 'worker', task: 'continue', resume: RESUME_ID, background: false },
+        { agent: 'worker', task: 'continue', resume: RESUME_ID },
         undefined,
         undefined,
-        makeCtx(agentDir)
+        makeCtx(agentDir, 'print')
     )
     assert.match(textOf(result), /^FAILED: .*No subagent found/)
     assert.equal(result.isError, true)
@@ -617,10 +621,10 @@ test('a foreground resume of a background run keeps its transcript', async t => 
 
     const result = await subagent.execute(
         'tool-call-1',
-        { agent: 'worker', task: 'continue', resume: RESUME_ID, background: false },
+        { agent: 'worker', task: 'continue', resume: RESUME_ID },
         undefined,
         undefined,
-        makeCtx(agentDir)
+        makeCtx(agentDir, 'print')
     )
     assert.equal(result.isError, undefined, textOf(result))
     assert.equal(existsFile(transcript), true, 'retention still owns the transcript')
@@ -708,10 +712,10 @@ test('a resume with an empty agent string infers the recorded agent', async t =>
 
     const result = await subagent.execute(
         'tool-call-1',
-        { agent: '', task: 'continue', resume: RESUME_ID, background: false },
+        { agent: '', task: 'continue', resume: RESUME_ID },
         undefined,
         undefined,
-        makeCtx(agentDir)
+        makeCtx(agentDir, 'print')
     )
     assert.equal(result.isError, undefined, textOf(result))
     assert.equal(await waitFor(() => spawnedSession(fake.spawnLog), 'the child spawn'), legacy)
@@ -1056,10 +1060,10 @@ test('a live foreground run advertises background and stop, and both drive it', 
 
     const pending = subagent.execute(
         'tool-call-control',
-        { agent: 'worker', task: 'watch me', background: false },
+        { agent: 'worker', task: 'watch me' },
         undefined,
         undefined,
-        makeCtx(agentDir)
+        makeCtx(agentDir, 'print')
     )
 
     const live = await waitFor(
@@ -1156,10 +1160,10 @@ test('stop replies running, never a terminal status it did not observe', async t
 
     const pending = subagent.execute(
         'tool-call-stop-measure',
-        { agent: 'worker', task: 'measure me', background: false },
+        { agent: 'worker', task: 'measure me' },
         undefined,
         undefined,
-        makeCtx(agentDir)
+        makeCtx(agentDir, 'print')
     )
     const live = await waitFor(
         () => service.list().find(info => info.status === 'running'),
@@ -1243,10 +1247,10 @@ test('a successful run lists as completed after it exits', async t => {
 
     const result = await subagent.execute(
         'tool-call-control-success',
-        { agent: 'worker', task: 'finish me', background: false },
+        { agent: 'worker', task: 'finish me' },
         undefined,
         undefined,
-        makeCtx(agentDir)
+        makeCtx(agentDir, 'print')
     )
     assert.notEqual(result.isError, true)
     // Outcomes are scoped to this test's store, so the title identifies the run.
@@ -1284,10 +1288,10 @@ test('a resume clears the previous outcome while the run is live again', async t
     fake.rearm()
     const pending = subagent.execute(
         'tool-call-resume-outcome-2',
-        { agent: 'worker', task: 'second pass', resume: asyncId, background: false },
+        { agent: 'worker', task: 'second pass', resume: asyncId },
         undefined,
         undefined,
-        makeCtx(agentDir)
+        makeCtx(agentDir, 'print')
     )
     const live = await waitFor(
         () => service.list().find(row => row.id === asyncId && row.status === 'running'),
@@ -1336,10 +1340,10 @@ test('outcomes survive a reload of the same session and go with a different one'
     const { module, subagent } = await loadDispatch()
     await subagent.execute(
         'tool-call-reload-outcome',
-        { agent: 'worker', task: 'before reload', background: false },
+        { agent: 'worker', task: 'before reload' },
         undefined,
         undefined,
-        makeCtx(agentDir)
+        makeCtx(agentDir, 'print')
     )
     const completed = () =>
         controlService()
@@ -1375,10 +1379,10 @@ test('deleting a persisted run drops its recorded outcome', async t => {
     const { module, subagent } = await loadDispatch()
     const result = await subagent.execute(
         'tool-call-delete-outcome',
-        { agent: 'worker', task: 'fail then delete', background: false },
+        { agent: 'worker', task: 'fail then delete' },
         undefined,
         undefined,
-        makeCtx(agentDir)
+        makeCtx(agentDir, 'print')
     )
     const { results } = result.details as { results: Array<{ subagentId: string }> }
     const id = results[0].subagentId

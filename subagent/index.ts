@@ -70,14 +70,21 @@ import {
     isCurrentSessionRun,
 } from './session-epoch.ts'
 import {
+    CONTROL_AVAILABILITY_CHANNEL,
+    CONTROL_DESCRIBE_REPLY_CHANNEL,
+    CONTROL_DESCRIBE_REQUEST_CHANNEL,
+    CONTROL_PROTOCOL_VERSION,
     SUBAGENT_CONTROL_REPLY_CHANNEL,
     SUBAGENT_CONTROL_REQUEST_CHANNEL,
+    type ControlAvailabilityEvent,
+    type ControlDescribeReply,
+    type ControlTarget,
     type SubagentCapability,
     type SubagentControlInfo,
     type SubagentControlReply,
     type SubagentControlResult,
     type SubagentControlStatus,
-} from '../paseo-control.ts'
+} from './paseo-control.ts'
 
 // A child turn is stdio-silent until the model emits its first token. Local
 // LLM providers can take >120s to reach that token on a large context or a
@@ -3814,7 +3821,7 @@ export type {
     SubagentControlInfo,
     SubagentControlResult,
     SubagentControlStatus,
-} from '../paseo-control.ts'
+} from './paseo-control.ts'
 
 export interface SubagentControlService {
     version: 1
@@ -4154,6 +4161,20 @@ function createSubagentControlService(): SubagentControlService {
     }
 }
 
+const SUBAGENT_CONTROL_TARGET: ControlTarget = 'subagent'
+const CONTROL_SESSION_SHUT_DOWN_REASON =
+    'Pi subagent control is unavailable: the session is shut down'
+
+interface SubagentControlState {
+    available: boolean
+}
+
+function controlProtocolVersionReason(version: unknown): string {
+    return version === undefined
+        ? `Pi subagent control requires protocol version ${CONTROL_PROTOCOL_VERSION}`
+        : `Pi subagent control does not support protocol version ${String(version)}`
+}
+
 function isControlRecord(value: unknown): value is Record<string, unknown> {
     return typeof value === 'object' && value !== null
 }
@@ -4166,9 +4187,61 @@ function emitSubagentControlReply(bus: EventBus, reply: SubagentControlReply): v
     }
 }
 
+function emitSubagentDescribeReply(bus: EventBus, reply: ControlDescribeReply): void {
+    try {
+        bus.emit(CONTROL_DESCRIBE_REPLY_CHANNEL, reply)
+    } catch (error) {
+        subagentDebugLog(`[subagent:control] reply failed: ${controlFailureReason(error)}`)
+    }
+}
+
+function emitSubagentAvailability(bus: EventBus, available: boolean): void {
+    const event: ControlAvailabilityEvent = {
+        version: 1,
+        target: SUBAGENT_CONTROL_TARGET,
+        available,
+    }
+    try {
+        bus.emit(CONTROL_AVAILABILITY_CHANNEL, event)
+    } catch (error) {
+        subagentDebugLog(
+            `[subagent:control] availability failed: ${controlFailureReason(error)}`
+        )
+    }
+}
+
+function handleSubagentDescribeRequest(
+    bus: EventBus,
+    state: SubagentControlState,
+    data: unknown
+): void {
+    if (!isControlRecord(data)) return
+    const requestId = data.requestId
+    if (typeof requestId !== 'string' || requestId.length === 0) return
+    if (data.target !== SUBAGENT_CONTROL_TARGET) return
+    if (data.version !== CONTROL_PROTOCOL_VERSION) {
+        emitSubagentDescribeReply(bus, {
+            requestId,
+            version: 1,
+            target: SUBAGENT_CONTROL_TARGET,
+            available: false,
+            code: 'unsupported_version',
+            reason: controlProtocolVersionReason(data.version),
+        })
+        return
+    }
+    emitSubagentDescribeReply(bus, {
+        requestId,
+        version: 1,
+        target: SUBAGENT_CONTROL_TARGET,
+        available: state.available,
+    })
+}
+
 async function handleSubagentControlRequest(
     bus: EventBus,
     service: SubagentControlService,
+    state: SubagentControlState,
     data: unknown
 ): Promise<void> {
     if (!isControlRecord(data)) return
@@ -4176,14 +4249,38 @@ async function handleSubagentControlRequest(
     if (typeof requestId !== 'string' || requestId.length === 0) return
     const action = data.action
     const id = typeof data.id === 'string' ? data.id : ''
+    const refusalId = action === 'list' ? '' : id
     try {
+        if (data.version !== CONTROL_PROTOCOL_VERSION) {
+            emitSubagentControlReply(bus, {
+                version: 1,
+                requestId,
+                ok: false,
+                id: refusalId,
+                code: 'unsupported_version',
+                reason: controlProtocolVersionReason(data.version),
+            })
+            return
+        }
+        if (!state.available) {
+            emitSubagentControlReply(bus, {
+                version: 1,
+                requestId,
+                ok: false,
+                id: refusalId,
+                code: 'no_control_channel',
+                reason: CONTROL_SESSION_SHUT_DOWN_REASON,
+            })
+            return
+        }
         if (action === 'list') {
             const runs = service.list()
-            emitSubagentControlReply(bus, { requestId, ok: true, runs })
+            emitSubagentControlReply(bus, { version: 1, requestId, ok: true, runs })
             return
         }
         if (action !== 'stop' && action !== 'background') {
             emitSubagentControlReply(bus, {
+                version: 1,
                 requestId,
                 ok: false,
                 id,
@@ -4195,6 +4292,7 @@ async function handleSubagentControlRequest(
             action === 'stop' ? await service.stop(id) : await service.background(id)
         if ('reason' in result) {
             emitSubagentControlReply(bus, {
+                version: 1,
                 requestId,
                 ok: false,
                 id: result.id,
@@ -4203,6 +4301,7 @@ async function handleSubagentControlRequest(
             return
         }
         emitSubagentControlReply(bus, {
+            version: 1,
             requestId,
             ok: true,
             id: result.id,
@@ -4210,61 +4309,80 @@ async function handleSubagentControlRequest(
         })
     } catch (error) {
         emitSubagentControlReply(bus, {
+            version: 1,
             requestId,
             ok: false,
-            id: action === 'list' ? '' : id,
+            id: refusalId,
             reason: controlFailureReason(error),
         })
     }
 }
 
-const controlSubscriptions = new WeakMap<EventBus, () => void>()
+interface SubagentControlSubscription {
+    detach(): void
+}
+
+const controlSubscriptions = new WeakMap<EventBus, SubagentControlSubscription>()
 
 function subscribeSubagentControl(
     bus: EventBus,
-    service: SubagentControlService
-): (() => void) | undefined {
-    controlSubscriptions.get(bus)?.()
-    let unsubscribe: (() => void) | undefined
+    service: SubagentControlService,
+    state: SubagentControlState
+): SubagentControlSubscription | undefined {
+    controlSubscriptions.get(bus)?.detach()
+    const unsubscribers: Array<() => void> = []
+    const subscription: SubagentControlSubscription = {
+        detach() {
+            if (controlSubscriptions.get(bus) === subscription)
+                controlSubscriptions.delete(bus)
+            for (const unsubscribe of unsubscribers.splice(0)) {
+                try {
+                    unsubscribe()
+                } catch (error) {
+                    subagentDebugLog(
+                        `[subagent:control] unregistration failed: ${controlFailureReason(error)}`
+                    )
+                }
+            }
+        },
+    }
     try {
-        unsubscribe = bus.on(SUBAGENT_CONTROL_REQUEST_CHANNEL, data => {
-            void handleSubagentControlRequest(bus, service, data)
-        })
+        unsubscribers.push(
+            bus.on(SUBAGENT_CONTROL_REQUEST_CHANNEL, data => {
+                void handleSubagentControlRequest(bus, service, state, data)
+            }),
+            bus.on(CONTROL_DESCRIBE_REQUEST_CHANNEL, data => {
+                handleSubagentDescribeRequest(bus, state, data)
+            })
+        )
     } catch (error) {
         subagentDebugLog(
             `[subagent:control] registration failed: ${controlFailureReason(error)}`
         )
+        subscription.detach()
         return undefined
     }
-    const detach = () => {
-        if (controlSubscriptions.get(bus) === detach) controlSubscriptions.delete(bus)
-        try {
-            unsubscribe?.()
-        } catch (error) {
-            subagentDebugLog(
-                `[subagent:control] unregistration failed: ${controlFailureReason(error)}`
-            )
-        }
-    }
-    controlSubscriptions.set(bus, detach)
-    return detach
+    controlSubscriptions.set(bus, subscription)
+    return subscription
 }
 
 export default function (pi: ExtensionAPI) {
     eventBus = pi.events
     latestPi = pi
     const controlService = createSubagentControlService()
-    let unsubscribeControl: (() => void) | undefined
-    const attachControl = () => {
-        if (unsubscribeControl) return
-        unsubscribeControl = subscribeSubagentControl(pi.events, controlService)
+    const controlState: SubagentControlState = { available: true }
+    const controlSubscription = subscribeSubagentControl(
+        pi.events,
+        controlService,
+        controlState
+    )
+    const isCurrentControl = () =>
+        controlSubscription !== undefined &&
+        controlSubscriptions.get(pi.events) === controlSubscription
+    const publishAvailability = (available: boolean) => {
+        if (!isCurrentControl()) return
+        emitSubagentAvailability(pi.events, available)
     }
-    const detachControl = () => {
-        const drop = unsubscribeControl
-        unsubscribeControl = undefined
-        drop?.()
-    }
-    attachControl()
     scheduleAsyncRetentionSweep()
     if (entryRendererPi !== pi) {
         // Text wraps the lines to the terminal width: the main screen throws on
@@ -4281,7 +4399,8 @@ export default function (pi: ExtensionAPI) {
     // resets session state: killed children belong to the session going away,
     // and their epoch-stale settlements must not notify into the new one.
     pi.on('session_shutdown', () => {
-        detachControl()
+        controlState.available = false
+        publishAvailability(false)
         advanceSessionEpoch()
         if (notifyDrainTimer) {
             clearTimeout(notifyDrainTimer)
@@ -4316,10 +4435,11 @@ export default function (pi: ExtensionAPI) {
 
     // The control listing is session-scoped, and shutdown clears the id: without
     // this capture the replacement session lists nothing until the model happens
-    // to call a subagent tool. session_start also re-subscribes after shutdown
-    // unsubscribed the handler; attachControl is a no-op when still attached.
+    // to call a subagent tool. The request listener stays registered across
+    // shutdown (gated on controlState), so only availability changes here.
     pi.on('session_start', (_event, ctx) => {
-        attachControl()
+        controlState.available = true
+        publishAvailability(true)
         capturePiSessionId(ctx)
         pruneSettledRunOutcomes(currentPiSessionId)
     })

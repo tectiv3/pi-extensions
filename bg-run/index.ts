@@ -16,19 +16,24 @@ import * as path from 'node:path'
 import type { EventBus, ExtensionAPI } from '@earendil-works/pi-coding-agent'
 import { Type } from 'typebox'
 import {
+    BG_RUN_CONTROL_CHANGE_CHANNEL,
     BG_RUN_CONTROL_REPLY_CHANNEL,
     BG_RUN_CONTROL_REQUEST_CHANNEL,
+    CONTROL_AVAILABILITY_CHANNEL,
+    CONTROL_DESCRIBE_REPLY_CHANNEL,
+    CONTROL_DESCRIBE_REQUEST_CHANNEL,
+    CONTROL_PROTOCOL_VERSION,
+    type BgRunControlChange,
     type BgRunControlInfo,
     type BgRunControlReply,
     type BgRunControlResult,
-} from '../paseo-control.ts'
+    type ControlAvailabilityEvent,
+    type ControlDescribeReply,
+    type ControlTarget,
+} from './paseo-control.ts'
 import { JobManager, formatElapsed, type Job } from './jobs.ts'
 
-export type {
-    BgRunCapability,
-    BgRunControlInfo,
-    BgRunControlResult,
-} from '../paseo-control.ts'
+export type { BgRunCapability, BgRunControlInfo, BgRunControlResult } from './paseo-control.ts'
 
 export interface BgRunControlService {
     version: 1
@@ -53,6 +58,20 @@ export interface BgRunCompletionJob {
     logPath: string
 }
 
+const BG_RUN_CONTROL_TARGET: ControlTarget = 'bg-run'
+const CONTROL_SESSION_SHUT_DOWN_REASON =
+    'Pi background work control is unavailable: the session is shut down'
+
+interface BgRunControlState {
+    available: boolean
+}
+
+function controlProtocolVersionReason(version: unknown): string {
+    return version === undefined
+        ? `Pi background work control requires protocol version ${CONTROL_PROTOCOL_VERSION}`
+        : `Pi background work control does not support protocol version ${String(version)}`
+}
+
 function isControlRecord(value: unknown): value is Record<string, unknown> {
     return typeof value === 'object' && value !== null
 }
@@ -65,18 +84,101 @@ function emitBgRunControlReply(bus: EventBus, reply: BgRunControlReply): void {
     }
 }
 
+function emitBgRunDescribeReply(bus: EventBus, reply: ControlDescribeReply): void {
+    try {
+        bus.emit(CONTROL_DESCRIBE_REPLY_CHANNEL, reply)
+    } catch {
+        // A failed describe reply must not break the handler.
+    }
+}
+
+function emitBgRunAvailability(bus: EventBus, available: boolean): void {
+    const event: ControlAvailabilityEvent = {
+        version: 1,
+        target: BG_RUN_CONTROL_TARGET,
+        available,
+    }
+    try {
+        bus.emit(CONTROL_AVAILABILITY_CHANNEL, event)
+    } catch {
+        // A failed availability event must not break the handler.
+    }
+}
+
+function handleBgRunDescribeRequest(
+    bus: EventBus,
+    state: BgRunControlState,
+    data: unknown
+): void {
+    if (!isControlRecord(data)) return
+    const requestId = data.requestId
+    if (typeof requestId !== 'string' || requestId.length === 0) return
+    if (data.target !== BG_RUN_CONTROL_TARGET) return
+    if (data.version !== CONTROL_PROTOCOL_VERSION) {
+        emitBgRunDescribeReply(bus, {
+            requestId,
+            version: 1,
+            target: BG_RUN_CONTROL_TARGET,
+            available: false,
+            code: 'unsupported_version',
+            reason: controlProtocolVersionReason(data.version),
+        })
+        return
+    }
+    emitBgRunDescribeReply(bus, {
+        requestId,
+        version: 1,
+        target: BG_RUN_CONTROL_TARGET,
+        available: state.available,
+    })
+}
+
 async function handleBgRunControlRequest(
     bus: EventBus,
     service: BgRunControlService,
+    state: BgRunControlState,
     data: unknown
 ): Promise<void> {
     if (!isControlRecord(data)) return
     const requestId = data.requestId
     if (typeof requestId !== 'string' || requestId.length === 0) return
     const id = typeof data.id === 'string' ? data.id : ''
+    const refusalId = data.action === 'list' ? '' : id
     try {
+        if (data.version !== CONTROL_PROTOCOL_VERSION) {
+            emitBgRunControlReply(bus, {
+                version: 1,
+                requestId,
+                ok: false,
+                id: refusalId,
+                code: 'unsupported_version',
+                reason: controlProtocolVersionReason(data.version),
+            })
+            return
+        }
+        if (!state.available) {
+            emitBgRunControlReply(bus, {
+                version: 1,
+                requestId,
+                ok: false,
+                id: refusalId,
+                code: 'no_control_channel',
+                reason: CONTROL_SESSION_SHUT_DOWN_REASON,
+            })
+            return
+        }
+        if (data.action === 'list') {
+            emitBgRunControlReply(bus, {
+                version: 1,
+                requestId,
+                ok: true,
+                runs: service.list(),
+            })
+            return
+        }
         if (data.action !== 'stop') {
             emitBgRunControlReply(bus, {
+                version: 1,
                 requestId,
                 ok: false,
                 id,
@@ -87,6 +189,7 @@ async function handleBgRunControlRequest(
         const result = await service.stop(id)
         if ('reason' in result) {
             emitBgRunControlReply(bus, {
+                version: 1,
                 requestId,
                 ok: false,
                 id: result.id,
@@ -95,6 +198,7 @@ async function handleBgRunControlRequest(
             return
         }
         emitBgRunControlReply(bus, {
+            version: 1,
             requestId,
             ok: true,
             id: result.id,
@@ -102,39 +206,92 @@ async function handleBgRunControlRequest(
         })
     } catch (error) {
         emitBgRunControlReply(bus, {
+            version: 1,
             requestId,
             ok: false,
-            id,
+            id: refusalId,
             reason: error instanceof Error ? error.message : String(error),
         })
     }
 }
 
-const controlSubscriptions = new WeakMap<EventBus, () => void>()
+interface BgRunControlSubscription {
+    detach(): void
+    attachChange(): void
+    detachChange(): void
+}
+
+const controlSubscriptions = new WeakMap<EventBus, BgRunControlSubscription>()
 
 function subscribeBgRunControl(
     bus: EventBus,
-    service: BgRunControlService
-): (() => void) | undefined {
-    controlSubscriptions.get(bus)?.()
-    let unsubscribe: (() => void) | undefined
-    try {
-        unsubscribe = bus.on(BG_RUN_CONTROL_REQUEST_CHANNEL, data => {
-            void handleBgRunControlRequest(bus, service, data)
-        })
-    } catch {
-        return undefined
-    }
-    const detach = () => {
-        if (controlSubscriptions.get(bus) === detach) controlSubscriptions.delete(bus)
+    service: BgRunControlService,
+    state: BgRunControlState
+): BgRunControlSubscription | undefined {
+    controlSubscriptions.get(bus)?.detach()
+    const unsubscribers: Array<() => void> = []
+    let unsubscribeChange: (() => void) | undefined
+
+    const detachChange = () => {
+        const drop = unsubscribeChange
+        unsubscribeChange = undefined
+        if (!drop) return
         try {
-            unsubscribe?.()
+            drop()
         } catch {
-            // The bus may already be gone; detaching is best effort.
+            // Best effort.
         }
     }
-    controlSubscriptions.set(bus, detach)
-    return detach
+
+    const attachChange = () => {
+        if (unsubscribeChange) return
+        try {
+            unsubscribeChange = service.subscribe(() => {
+                if (!state.available) return
+                try {
+                    const change: BgRunControlChange = { version: 1, runs: service.list() }
+                    bus.emit(BG_RUN_CONTROL_CHANGE_CHANNEL, change)
+                } catch {
+                    // A failed change notification must not break job bookkeeping.
+                }
+            })
+        } catch {
+            unsubscribeChange = undefined
+        }
+    }
+
+    const subscription: BgRunControlSubscription = {
+        detach() {
+            if (controlSubscriptions.get(bus) === subscription)
+                controlSubscriptions.delete(bus)
+            detachChange()
+            for (const unsubscribe of unsubscribers.splice(0)) {
+                try {
+                    unsubscribe()
+                } catch {
+                    // The bus may already be gone; detaching is best effort.
+                }
+            }
+        },
+        attachChange,
+        detachChange,
+    }
+    try {
+        unsubscribers.push(
+            bus.on(BG_RUN_CONTROL_REQUEST_CHANNEL, data => {
+                void handleBgRunControlRequest(bus, service, state, data)
+            }),
+            bus.on(CONTROL_DESCRIBE_REQUEST_CHANNEL, data => {
+                handleBgRunDescribeRequest(bus, state, data)
+            })
+        )
+    } catch {
+        subscription.detach()
+        return undefined
+    }
+    controlSubscriptions.set(bus, subscription)
+    attachChange()
+    return subscription
 }
 
 const NOTIFY_BATCH_MS = 50
@@ -268,17 +425,15 @@ export default function bgRun(pi: ExtensionAPI) {
             return () => listeners.delete(listener)
         },
     }
-    let unsubscribeControl: (() => void) | undefined
-    const attachControl = () => {
-        if (unsubscribeControl) return
-        unsubscribeControl = subscribeBgRunControl(pi.events, service)
+    const controlState: BgRunControlState = { available: true }
+    const controlSubscription = subscribeBgRunControl(pi.events, service, controlState)
+    const isCurrentControl = () =>
+        controlSubscription !== undefined &&
+        controlSubscriptions.get(pi.events) === controlSubscription
+    const publishAvailability = (available: boolean) => {
+        if (!isCurrentControl()) return
+        emitBgRunAvailability(pi.events, available)
     }
-    const detachControl = () => {
-        const drop = unsubscribeControl
-        unsubscribeControl = undefined
-        drop?.()
-    }
-    attachControl()
 
     pi.registerTool({
         name: 'bg_run',
@@ -326,12 +481,16 @@ export default function bgRun(pi: ExtensionAPI) {
     })
 
     pi.on('session_start', () => {
-        manager = createManager()
-        attachControl()
+        controlState.available = true
+        if (!manager) manager = createManager()
+        if (isCurrentControl()) controlSubscription?.attachChange()
+        publishAvailability(true)
     })
 
     pi.on('session_shutdown', async () => {
-        detachControl()
+        controlState.available = false
+        controlSubscription?.detachChange()
+        publishAvailability(false)
         const ending = manager
         manager = undefined
         if (notifyTimer) clearTimeout(notifyTimer)

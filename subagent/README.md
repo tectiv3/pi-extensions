@@ -496,21 +496,34 @@ ResourceLoader, shared by every extension). Channel names and payload types live
 
 - request channel: `paseo:subagent:control`
 - reply channel: `paseo:subagent:control:reply`
+- describe request channel: `paseo:control:describe`
+- describe reply channel: `paseo:control:describe:reply`
+- availability event channel: `paseo:control:availability`
 
 ```ts
+type ControlFailureCode = 'no_control_channel' | 'unsupported_version'
+
 type SubagentControlRequest =
-    | { requestId: string; action: 'list' }
-    | { requestId: string; action: 'stop' | 'background'; id: string }
+    | { version: 1; requestId: string; action: 'list' }
+    | { version: 1; requestId: string; action: 'stop' | 'background'; id: string }
 
 type SubagentControlReply =
-    | { requestId: string; ok: true; runs: SubagentControlInfo[] }
+    | { version: 1; requestId: string; ok: true; runs: SubagentControlInfo[] }
     | {
+          version: 1
           requestId: string
           ok: true
           id: string
           status: 'running' | 'completed' | 'failed' | 'canceled'
       }
-    | { requestId: string; ok: false; id: string; reason: string }
+    | {
+          version: 1
+          requestId: string
+          ok: false
+          id: string
+          reason: string
+          code?: ControlFailureCode
+      }
 
 interface SubagentControlInfo {
     id: string // full run id
@@ -521,17 +534,54 @@ interface SubagentControlInfo {
     sessionFile?: string // the run's transcript, when one exists on disk
     title?: string // task preview
 }
+
+interface ControlDescribeRequest {
+    version: 1
+    requestId: string
+    target: 'subagent' | 'bg-run'
+}
+
+type ControlDescribeReply =
+    | { version: 1; requestId: string; target: 'subagent'; available: boolean }
+    | {
+          version: 1
+          requestId: string
+          target: 'subagent'
+          available: false
+          code: 'unsupported_version'
+          reason: string
+      }
+
+interface ControlAvailabilityEvent {
+    version: 1
+    target: 'subagent' | 'bg-run'
+    available: boolean
+}
 ```
 
-Every reply echoes the request's `requestId`. The handler is registered at extension load
-and ensured on `session_start` (idempotent: a repeated `session_start` adds no second
-handler), and unsubscribed on `session_shutdown`. A request after shutdown — or before the
-extension is loaded — therefore gets no reply; the caller's timeout is what the bridge maps
-to `no_control_channel`, while a live service's own refusals are codeless
-`{ ok: false, id, reason }`. A payload without a string `requestId` is ignored; an unknown
-action replies `{ ok: false, id, reason: 'Pi subagent control does not support <action>' }`.
-The handler never throws out of the event bus: an internal error becomes an `{ ok: false,
-reason }` reply.
+Every request and event carries `version: 1`. A request with a missing or wrong version is
+answered explicitly with `{ version: 1, requestId, ok: false, id, code: 'unsupported_version',
+reason }` (or, for describe, `{ ..., available: false, code: 'unsupported_version', reason }`),
+never with silence; malformed payloads without a string `requestId` are ignored. A payload
+whose `target` is not `subagent` is ignored on the shared describe channel, so the two
+extensions answer independently of load order.
+
+Every reply echoes the request's `requestId`. The control and describe listeners are
+registered at extension load and kept for the bus lifetime, gated on session state (a
+re-init on the same bus replaces the previous registration). After `session_shutdown`,
+control requests reply immediately with `{ version: 1, ok: false, id, code:
+'no_control_channel', reason: 'Pi subagent control is unavailable: the session is shut down' }`
+and describe replies `available: false`. On `session_start` the extension emits
+`paseo:control:availability` with `{ version: 1, target: 'subagent', available: true }`, and on
+`session_shutdown` with `available: false`. A caller that may have missed an event can send a
+correlated describe request (`{ version: 1, requestId, target: 'subagent' }`) and receive
+`{ version: 1, requestId, target: 'subagent', available }`; no reply means the extension is not
+installed, so the caller can fail fast instead of waiting out a control timeout.
+
+A live service's own refusals are codeless `{ ok: false, id, reason }`; only transport-level
+refusals carry a `code`. An unknown action replies `{ ok: false, id, reason: 'Pi subagent
+control does not support <action>' }`. The handler never throws out of the event bus: an
+internal error becomes an `{ ok: false, reason }` reply.
 
 `list` returns `runs` scoped to the current pi session (captured on `session_start`) and
 merges three sources, later ones winning:

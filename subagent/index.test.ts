@@ -14,6 +14,9 @@ import { createHash } from 'node:crypto'
 import { join } from 'node:path'
 import test, { type TestContext } from 'node:test'
 import {
+    CONTROL_AVAILABILITY_CHANNEL,
+    CONTROL_DESCRIBE_REPLY_CHANNEL,
+    CONTROL_DESCRIBE_REQUEST_CHANNEL,
     SUBAGENT_CONTROL_REPLY_CHANNEL,
     SUBAGENT_CONTROL_REQUEST_CHANNEL,
     type SubagentControlInfo,
@@ -898,14 +901,18 @@ test('a resume re-checks liveness after the trust confirm', async t => {
 // and fail-closed behavior.
 
 type ControlReply = { requestId: string; ok: boolean; [key: string]: unknown }
+type DescribeReply = { requestId: string; [key: string]: unknown }
 
 let nextControlRequestId = 0
 
-function controlRequest(
+function correlatedRequest<T extends Record<string, unknown>>(
     bus: ControlBus,
+    requestChannel: string,
+    replyChannel: string,
     payload: Record<string, unknown>,
-    timeoutMs = 2000
-): Promise<ControlReply> {
+    timeoutMs: number,
+    options: { omitVersion?: boolean } = {}
+): Promise<T> {
     const requestId = `req-${++nextControlRequestId}`
     return new Promise((resolve, reject) => {
         let settled = false
@@ -914,19 +921,57 @@ function controlRequest(
             if (settled) return
             settled = true
             unsubscribe()
-            reject(new Error(`timed out waiting for ${String(payload.action)} reply`))
+            reject(
+                new Error(
+                    `timed out waiting for ${String(payload.action ?? payload.target)} reply`
+                )
+            )
         }, timeoutMs)
-        unsubscribe = bus.on(SUBAGENT_CONTROL_REPLY_CHANNEL, data => {
+        unsubscribe = bus.on(replyChannel, data => {
             if (settled || typeof data !== 'object' || data === null) return
             const reply = data as Record<string, unknown>
             if (reply.requestId !== requestId) return
             settled = true
             clearTimeout(timer)
             unsubscribe()
-            resolve(reply as ControlReply)
+            resolve(reply as T)
         })
-        bus.emit(SUBAGENT_CONTROL_REQUEST_CHANNEL, { ...payload, requestId })
+        const request: Record<string, unknown> = { ...payload, requestId }
+        if (!options.omitVersion && !('version' in payload)) request.version = 1
+        bus.emit(requestChannel, request)
     })
+}
+
+function controlRequest(
+    bus: ControlBus,
+    payload: Record<string, unknown>,
+    timeoutMs = 2000,
+    options: { omitVersion?: boolean } = {}
+): Promise<ControlReply> {
+    return correlatedRequest<ControlReply>(
+        bus,
+        SUBAGENT_CONTROL_REQUEST_CHANNEL,
+        SUBAGENT_CONTROL_REPLY_CHANNEL,
+        payload,
+        timeoutMs,
+        options
+    )
+}
+
+function describeRequest(
+    bus: ControlBus,
+    payload: Record<string, unknown>,
+    timeoutMs = 2000,
+    options: { omitVersion?: boolean } = {}
+): Promise<DescribeReply> {
+    return correlatedRequest<DescribeReply>(
+        bus,
+        CONTROL_DESCRIBE_REQUEST_CHANNEL,
+        CONTROL_DESCRIBE_REPLY_CHANNEL,
+        payload,
+        timeoutMs,
+        options
+    )
 }
 
 async function controlList(bus: ControlBus): Promise<SubagentControlInfo[]> {
@@ -1271,7 +1316,7 @@ test('stop replies running, never a terminal status it did not observe', async t
     )
 })
 
-test('session_shutdown unsubscribes the control handler and a new session re-registers it', async t => {
+test('session_shutdown keeps the control handler and refuses immediately; a new session re-registers', async t => {
     const agentDir = tempAgentDir(t)
     seedControlStore(agentDir)
     const { module } = await loadDispatch()
@@ -1287,13 +1332,22 @@ test('session_shutdown unsubscribes the control handler and a new session re-reg
     assert.ok(shutdown, 'the extension registered a session_shutdown handler')
     shutdown()
 
-    // Unsubscribed, not stubbed: a caller after shutdown gets no reply and treats
-    // its timeout as no_control_channel.
-    await assert.rejects(controlRequest(bus, { action: 'list' }, 100), /timed out/)
-    await assert.rejects(
-        controlRequest(bus, { action: 'stop', id: CONTROL_ABORTED_ID }, 100),
-        /timed out/
+    const refusedList = await controlRequest(bus, { action: 'list' }, 100)
+    assert.equal(refusedList.version, 1)
+    assert.equal(refusedList.ok, false)
+    assert.equal(refusedList.id, '')
+    assert.equal(refusedList.code, 'no_control_channel')
+    assert.match(String(refusedList.reason), /session is shut down/)
+
+    const refusedStop = await controlRequest(
+        bus,
+        { action: 'stop', id: CONTROL_ABORTED_ID },
+        100
     )
+    assert.equal(refusedStop.version, 1)
+    assert.equal(refusedStop.ok, false)
+    assert.equal(refusedStop.id, CONTROL_ABORTED_ID)
+    assert.equal(refusedStop.code, 'no_control_channel')
 
     // The replacement session starts with its own handler and lists its own rows.
     const next = initWithHandlers(module)
@@ -1304,6 +1358,85 @@ test('session_shutdown unsubscribes the control handler and a new session re-reg
     )
     next.handlers.get('session_start')?.({ type: 'session_start' }, makeCtx(agentDir))
     assert.equal((await controlList(next.bus)).length, 2)
+})
+
+test('control requests reject missing or unsupported protocol versions explicitly', async t => {
+    const agentDir = tempAgentDir(t)
+    seedControlStore(agentDir)
+    const { module } = await loadDispatch()
+    const { handlers, bus } = initWithHandlers(module)
+    handlers.get('session_start')?.({ type: 'session_start' }, makeCtx(agentDir))
+
+    const missing = await controlRequest(bus, { action: 'list' }, 1000, {
+        omitVersion: true,
+    })
+    assert.equal(missing.version, 1)
+    assert.equal(missing.ok, false)
+    assert.equal(missing.id, '')
+    assert.equal(missing.code, 'unsupported_version')
+    assert.match(String(missing.reason), /requires protocol version 1/)
+
+    const wrong = await controlRequest(bus, {
+        version: 2,
+        action: 'stop',
+        id: CONTROL_ABORTED_ID,
+    })
+    assert.equal(wrong.version, 1)
+    assert.equal(wrong.ok, false)
+    assert.equal(wrong.id, CONTROL_ABORTED_ID)
+    assert.equal(wrong.code, 'unsupported_version')
+    assert.match(String(wrong.reason), /does not support protocol version 2/)
+
+    assert.equal((await controlList(bus)).length, 2, 'version refusals do not act')
+})
+
+test('describe and availability report session state per target and reject bad versions', async t => {
+    const agentDir = tempAgentDir(t)
+    const { module } = await loadDispatch()
+    const { handlers, bus } = initWithHandlers(module)
+    const availability: Array<Record<string, unknown>> = []
+    const off = bus.on(CONTROL_AVAILABILITY_CHANNEL, data => {
+        availability.push(data as Record<string, unknown>)
+    })
+
+    handlers.get('session_start')?.({ type: 'session_start' }, makeCtx(agentDir))
+    const ready = await describeRequest(bus, { target: 'subagent' })
+    assert.equal(ready.version, 1)
+    assert.equal(ready.target, 'subagent')
+    assert.equal(ready.available, true)
+    assert.deepEqual(availability, [{ version: 1, target: 'subagent', available: true }])
+
+    await assert.rejects(
+        describeRequest(bus, { target: 'bg-run' }, 50),
+        /timed out/,
+        'an extension answers only for its own target'
+    )
+
+    handlers.get('session_shutdown')?.()
+    const stopped = await describeRequest(bus, { target: 'subagent' })
+    assert.equal(stopped.version, 1)
+    assert.equal(stopped.target, 'subagent')
+    assert.equal(stopped.available, false)
+    assert.deepEqual(availability.at(-1), {
+        version: 1,
+        target: 'subagent',
+        available: false,
+    })
+
+    const wrong = await describeRequest(bus, { target: 'subagent', version: 2 })
+    assert.equal(wrong.version, 1)
+    assert.equal(wrong.target, 'subagent')
+    assert.equal(wrong.available, false)
+    assert.equal(wrong.code, 'unsupported_version')
+    assert.match(String(wrong.reason), /does not support protocol version 2/)
+
+    const missing = await describeRequest(bus, { target: 'subagent' }, 1000, {
+        omitVersion: true,
+    })
+    assert.equal(missing.available, false)
+    assert.equal(missing.code, 'unsupported_version')
+    assert.match(String(missing.reason), /requires protocol version 1/)
+    off()
 })
 
 test("an older session shutdown does not retire a newer init's handler", async t => {

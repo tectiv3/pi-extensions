@@ -3,8 +3,16 @@
 pi coding-agent extensions, TypeScript, loaded directly by pi (no build step).
 
 - **`subagent/`** — subagent tool: delegates tasks to specialized agents with isolated context
-  windows. Single mode; persistence and resume of interrupted runs; background and
-  foreground runs with notifications; inspect, collect and steering of running subagents.
+  windows. Single mode; persistence and resume of interrupted runs; interactive calls run as
+  detached background runs with notifications (print mode is foreground); inspect, collect and
+  steering of running subagents.
+- **`bg-run/`** — background shell jobs: `bg_run`, `bg_list`, `bg_kill`, `/bg`, completion wake-up
+  and the Paseo control service. See `bg-run/README.md`.
+- **`notify/`** — desktop notifications (OSC 777 / OSC 9) when the agent settles, errors, or waits
+  on a prompt; `/notify` command. See `notify/README.md`.
+- **`log-memory/`** — memory by searching the session log: `log_list`, `log_search`, `log_read`,
+  `log_query` over an FTS5 index of every content block, plus hand-written pins from
+  `.serena/memories/` injected into the system prompt. See `log-memory/README.md`.
 - **`ask-user-question/`** — structured question tool: single- and multi-question prompts with
   typed option pages, tabbed navigation for multiple questions, `allowOther` free-text option,
   and remote answer relay (answers can arrive from the mobile companion via the `rc` extension).
@@ -60,13 +68,12 @@ Ctrl+C abort propagation (the parallel mode the example shipped was removed here
 - **Per-subagent abort** — from the manager view.
 - **Question relay** — a subagent's own `ask_user_question` call is relayed to the parent,
   so a child can ask the user questions through the parent's tool.
-- **Background runs** — the default for single-mode calls: `background` omitted (or `true`)
-  returns immediately and leaves the child running detached from parent Escape; completion is
-  delivered as a coalesced notification (settlements within 100 ms arrive as a single turn)
-  and the full result is fetched with `subagent_collect`. `background: false` waits for the
-  result in the current turn.
-- **Running-subagents footer** — the pi footer shows live running subagents
-  (`⏳ <n>: <agent> <elapsed>`) while any run is in flight.
+- **Background runs** — every interactive single-mode call returns immediately and leaves the
+  child running detached from parent Escape; completion is delivered as a coalesced notification
+  (settlements within 100 ms arrive as a single turn) and the full result is fetched with
+  `subagent_collect`. Print mode is always foreground; there is no per-call foreground toggle.
+- **Running-subagents footer** — the pi footer shows live running subagents while any run is in
+  flight (`⏳ <n>: <agent> <short-id> <elapsed> <turns>t ↓<output>`, refreshed every 10 s).
 
 **`ask-user-question/`** is a fork of the
 [questionnaire example](https://github.com/earendil-works/pi-mono/blob/main/packages/coding-agent/examples/extensions/questionnaire.ts)
@@ -94,12 +101,20 @@ Symlink each extension directory into your agent dir:
 
 ```sh
 ln -s "$PWD/subagent" ~/.pi/agent/extensions/subagent
+ln -s "$PWD/bg-run" ~/.pi/agent/extensions/bg-run
 ln -s "$PWD/ask-user-question" ~/.pi/agent/extensions/ask-user-question
 ln -s "$PWD/index" ~/.pi/agent/extensions/index
+ln -s "$PWD/log-memory" ~/.pi/agent/extensions/log-memory
+ln -s "$PWD/notify" ~/.pi/agent/extensions/notify
 ln -s "$PWD/simplify" ~/.pi/agent/extensions/simplify
 ln -s "$PWD/smart-fold" ~/.pi/agent/extensions/smart-fold
 ln -s "$PWD/multi-opencode-go" ~/.pi/agent/extensions/multi-opencode-go
 ```
+
+State outside the repo: `subagent/` persists runs under `~/.pi/agent/subagents/`,
+`multi-opencode-go/` stores its toggle under `~/.pi/agent/`, `bg-run/` writes per-session logs
+under `$TMPDIR/bg-run-*`, and `log-memory/` keeps a disposable SQLite index at
+`~/.pi/agent/log-memory/index.db`.
 
 Type-checks against host pi package stubs in `types.d.ts`; see `AGENTS.md` for the check
 commands and baseline rules.

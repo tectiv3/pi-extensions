@@ -44,9 +44,9 @@ If failover was persisted on but the failover account is no longer configured at
 
 ## Footer status
 
-While failover is on, the pi footer shows the single glyph `🐾` under the `multi-opencode-go` status key. It is cleared when failover is turned off and on session shutdown. Print mode and no-UI hosts never get it.
+The pi footer always shows the `multi-opencode-go` status: `primary` while using pi's primary key, or `🐾 <label>` (the failover account label, defaulting to `failover`) while failover is on. It updates when `/opencode-switch` toggles the mode and is cleared on session shutdown. Print mode and no-UI hosts never get it.
 
-When failover is already on at `session_start`, a one-time info notice reports the active failover label: `opencode-go: failover active (<label>)`.
+When failover is already on at `session_start`, a one-time info notice reports the active failover label: `opencode-go: failover active (<label>)`. If failover was persisted on but the failover account is missing, the status shows `primary`.
 
 ## State and logging
 

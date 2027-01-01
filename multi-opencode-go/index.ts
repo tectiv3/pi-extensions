@@ -135,11 +135,9 @@ export default function multiOpencodeGo(pi: ExtensionAPI): void {
     // the host no-ops setStatus for them.
     function publishStatus(ctx: ExtensionContext): void {
         if (ctx.hasUI === false || ctx.mode === 'print') return
+        const text = failoverOn && failover ? `${FAILOVER_GLYPH} ${failover.label}` : 'primary'
         try {
-            ctx.ui.setStatus?.(
-                'multi-opencode-go',
-                failoverOn && failover ? FAILOVER_GLYPH : undefined
-            )
+            ctx.ui.setStatus?.('multi-opencode-go', text)
         } catch {
             // Footer status is best-effort; never break session or command paths.
         }

@@ -276,7 +276,7 @@ test('a stale persisted on with no failover account is forced off', t => {
     assert.deepEqual(headers, { Authorization: 'Bearer primary' })
 })
 
-test('session_start publishes the failover glyph and a startup notice when on', t => {
+test('session_start publishes the failover label and a startup notice when on', t => {
     const dir = makeAgentDir(t)
     writeAuth(dir, { 'opencode-go-failover': { label: 'second', key: 'sk-second' } })
     saveFailoverOn(true)
@@ -286,29 +286,56 @@ test('session_start publishes the failover glyph and a startup notice when on', 
     const statuses = new Map<string, string | undefined>()
     start(pi, makeCtx(pi.notices, undefined, statuses))
 
-    assert.equal(statuses.get('multi-opencode-go'), FAILOVER_GLYPH)
+    assert.equal(statuses.get('multi-opencode-go'), `${FAILOVER_GLYPH} second`)
     assert.equal(pi.notices.length, 1)
     assert.equal(pi.notices[0][1], 'info')
     assert.match(pi.notices[0][0], /opencode-go: failover active \(second\)/)
 })
 
-test('session_start clears the status and stays quiet when failover is off', t => {
+test('session_start publishes the default label when the account label is unset', t => {
+    const dir = makeAgentDir(t)
+    writeAuth(dir, { 'opencode-go-failover': { key: 'sk-second' } })
+    saveFailoverOn(true)
+
+    const pi = makePi()
+    multiOpencodeGo(pi.api)
+    const statuses = new Map<string, string | undefined>()
+    start(pi, makeCtx(pi.notices, undefined, statuses))
+
+    assert.equal(statuses.get('multi-opencode-go'), `${FAILOVER_GLYPH} failover`)
+})
+
+test('session_start publishes primary and stays quiet when failover is off', t => {
     const dir = makeAgentDir(t)
     writeAuth(dir, { 'opencode-go-failover': { label: 'second', key: 'sk-second' } })
 
     const pi = makePi()
     multiOpencodeGo(pi.api)
     const statuses = new Map<string, string | undefined>([
-        ['multi-opencode-go', FAILOVER_GLYPH],
+        ['multi-opencode-go', `${FAILOVER_GLYPH} second`],
     ])
     start(pi, makeCtx(pi.notices, undefined, statuses))
 
-    assert.ok(statuses.has('multi-opencode-go'))
-    assert.equal(statuses.get('multi-opencode-go'), undefined)
+    assert.equal(statuses.get('multi-opencode-go'), 'primary')
     assert.deepEqual(pi.notices, [])
 })
 
-test('/opencode-switch sets the glyph when on and clears it when off', async t => {
+test('session_start publishes primary when failover is persisted on but the account is missing', t => {
+    const dir = makeAgentDir(t)
+    writeAuth(dir, { 'opencode-go': { key: 'sk-primary' } })
+    saveFailoverOn(true)
+
+    const pi = makePi()
+    multiOpencodeGo(pi.api)
+    const statuses = new Map<string, string | undefined>([
+        ['multi-opencode-go', `${FAILOVER_GLYPH} second`],
+    ])
+    start(pi, makeCtx(pi.notices, undefined, statuses))
+
+    assert.equal(statuses.get('multi-opencode-go'), 'primary')
+})
+
+test('/opencode-switch updates the label when on and primary when off', async t => {
     const dir = makeAgentDir(t)
     writeAuth(dir, { 'opencode-go-failover': { label: 'second', key: 'sk-second' } })
 
@@ -316,14 +343,15 @@ test('/opencode-switch sets the glyph when on and clears it when off', async t =
     multiOpencodeGo(pi.api)
     const statuses = new Map<string, string | undefined>()
     start(pi, makeCtx(pi.notices, undefined, statuses))
+    assert.equal(statuses.get('multi-opencode-go'), 'primary')
     const command = pi.commands.get('opencode-switch')
     assert.ok(command)
 
     await command.handler('on', makeCtx(pi.notices, undefined, statuses))
-    assert.equal(statuses.get('multi-opencode-go'), FAILOVER_GLYPH)
+    assert.equal(statuses.get('multi-opencode-go'), `${FAILOVER_GLYPH} second`)
 
     await command.handler('off', makeCtx(pi.notices, undefined, statuses))
-    assert.equal(statuses.get('multi-opencode-go'), undefined)
+    assert.equal(statuses.get('multi-opencode-go'), 'primary')
 })
 
 test('print mode and no-UI contexts never call setStatus', t => {
@@ -339,6 +367,11 @@ test('print mode and no-UI contexts never call setStatus', t => {
         start(pi, makeCtx(pi.notices, undefined, statuses, overrides))
         assert.equal(statuses.size, 0)
     }
+
+    const off = new Map<string, string | undefined>()
+    saveFailoverOn(false)
+    start(pi, makeCtx(pi.notices, undefined, off, { mode: 'print' }))
+    assert.equal(off.size, 0)
 })
 
 test('session_shutdown clears the footer status', () => {

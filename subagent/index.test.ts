@@ -3,6 +3,7 @@ import {
     existsSync,
     mkdirSync,
     mkdtempSync,
+    readdirSync,
     readFileSync,
     rmSync,
     utimesSync,
@@ -22,7 +23,7 @@ import {
     type SubagentControlInfo,
 } from '../paseo-control.ts'
 import { ASYNC_DIR_SUFFIX, ASYNC_RETENTION_MS, sweepExpiredAsyncDirs } from './run-storage.ts'
-import { advanceSessionEpoch, currentSessionEpoch } from './session-epoch.ts'
+import { advanceSessionEpoch } from './session-epoch.ts'
 
 // The extension's entry module imports the host packages that pi provides at
 // runtime, so the test has to substitute them: everything here is only reached
@@ -47,7 +48,7 @@ export const parseFrontmatter = text => {
 }
 export const withFileMutationQueue = (_path, fn) => fn()
 export const StringEnum = values => ({ type: 'string', enum: values })
-export const uuidv7 = () => 'stub0000-0000-4000-8000-000000000000'
+export const uuidv7 = (() => { let counter = 0; return () => 'stub0000-0000-4000-8000-' + String(++counter).padStart(12, '0') })()
 export class Container { addChild() {} }
 export class Text { constructor(text) { this.text = text } }
 export class Markdown { constructor(text) { this.text = text } }
@@ -88,15 +89,27 @@ type SubagentModule = {
     recoverableMiss: (reason: string) => string
     deletePersistedRunArtifacts: (subagentId: string) => string | undefined
     preSpawnMissReason: (result: any, subject?: string) => string | undefined
-    emitBackgroundSettlement: (
-        id: string,
-        agent: string,
-        status: 'succeeded' | 'failed' | 'aborted',
-        runEpoch: number
-    ) => void
 }
 
 type EntryRecord = { customType: string; data: unknown }
+
+type SentMessage = {
+    message: {
+        customType: string
+        content: string
+        display: boolean
+        details: {
+            notifications: Array<{
+                agent: string
+                status: string
+                asyncToken: string
+                content: string
+                notification?: { shortId: string; text: string }
+            }>
+        }
+    }
+    options: { deliverAs?: string; triggerTurn?: boolean } | undefined
+}
 
 type Tool = {
     name: string
@@ -140,6 +153,7 @@ type Dispatch = {
     subagent: Tool
     tools: Map<string, Tool>
     entries: EntryRecord[]
+    sendMessages: SentMessage[]
     handlers: Map<string, (...args: unknown[]) => unknown>
     bus: ControlBus
 }
@@ -152,6 +166,7 @@ function loadDispatch(): Promise<Dispatch> {
         const module = (await import('./index.ts')) as unknown as SubagentModule
         const tools = new Map<string, Tool>()
         const entries: EntryRecord[] = []
+        const sendMessages: SentMessage[] = []
         const handlers = new Map<string, (...args: unknown[]) => unknown>()
         const bus = createControlBus()
         module.default({
@@ -165,11 +180,13 @@ function loadDispatch(): Promise<Dispatch> {
                 handlers.set(event, handler),
             appendEntry: (customType: string, data: unknown) =>
                 entries.push({ customType, data }),
+            sendMessage: (message: SentMessage['message'], options?: SentMessage['options']) =>
+                sendMessages.push({ message, options }),
             events: bus,
         })
         const subagent = tools.get('subagent')
         assert.ok(subagent, 'the subagent tool was registered')
-        return { module, subagent, tools, entries, handlers, bus }
+        return { module, subagent, tools, entries, sendMessages, handlers, bus }
     })()
     return dispatch
 }
@@ -339,33 +356,6 @@ test('recoverableMiss keeps one prefixed line', async () => {
     )
 })
 
-const STALE_RUN_ID = '0195f2c4-7b1e-7c3a-9f21-8d0e6a4b2c31'
-
-// A settlement that arrives after session_shutdown belongs to a run whose
-// transcript is gone: it must not write a notice into the replacement session.
-test('a stale-epoch settlement writes no notice entry', async () => {
-    const { module, entries } = await loadDispatch()
-    const staleEpoch = currentSessionEpoch()
-    advanceSessionEpoch()
-
-    const entriesBefore = entries.length
-    module.emitBackgroundSettlement(STALE_RUN_ID, 'worker', 'failed', staleEpoch)
-
-    assert.equal(entries.length, entriesBefore, 'no entry for a torn-down session')
-})
-
-test('a live-epoch settlement writes the notice entry', async () => {
-    const { module, entries } = await loadDispatch()
-
-    const entriesBefore = entries.length
-    module.emitBackgroundSettlement(STALE_RUN_ID, 'worker', 'aborted', currentSessionEpoch())
-
-    const appended = entries.slice(entriesBefore)
-    assert.equal(appended.length, 1, 'one entry per settlement')
-    assert.equal(appended[0].customType, 'subagent-notify')
-    assert.match(String((appended[0].data as { content: string }).content), /stopped/)
-})
-
 function existsFile(target: string): boolean {
     try {
         return existsSync(target)
@@ -406,6 +396,9 @@ const sessionIndex = args.indexOf('--session')
 if (sessionIndex !== -1) {
     const session = args[sessionIndex + 1]
     writeFileSync(process.env.FAKE_PI_LOG, session + '\\n')
+    if (process.env.FAKE_PI_READY_DIR) {
+        writeFileSync(process.env.FAKE_PI_READY_DIR + '/' + process.pid, 'ready\\n')
+    }
     if (process.env.FAKE_PI_WAIT) {
         const deadline = Date.now() + 5000
         while (!existsSync(process.env.FAKE_PI_WAIT) && Date.now() < deadline) {
@@ -414,6 +407,26 @@ if (sessionIndex !== -1) {
     }
     writeFileSync(session, JSON.stringify({ type: 'session', id: 'fake-session' }) + '\\n')
 }
+if (process.env.FAKE_PI_OUTPUT !== undefined) {
+    process.stdout.write(JSON.stringify({
+        type: 'message_end',
+        message: {
+            role: 'assistant',
+            content: [{ type: 'text', text: process.env.FAKE_PI_OUTPUT }],
+            stopReason: 'end',
+            model: 'fake-model',
+            usage: {
+                input: 10,
+                output: 5,
+                cacheRead: 0,
+                cacheWrite: 0,
+                cost: { total: 0 },
+                totalTokens: 15,
+            },
+        },
+    }) + '\\n')
+}
+if (process.env.FAKE_PI_STDERR) process.stderr.write(process.env.FAKE_PI_STDERR + '\\n')
 if (process.env.FAKE_PI_HOLD) {
     // Settled but not exited: the parent sees agent_settled while the process lives.
     process.stdout.write(JSON.stringify({ type: 'agent_settled' }) + '\\n')
@@ -440,7 +453,14 @@ interface FakePi {
 function useFakePi(
     t: TestContext,
     agentDir: string,
-    opts: { waitForRelease?: boolean; holdAfterSettle?: boolean; exitCode?: number } = {}
+    opts: {
+        waitForRelease?: boolean
+        holdAfterSettle?: boolean
+        exitCode?: number
+        output?: string
+        stderr?: string
+        readyDir?: string
+    } = {}
 ): FakePi {
     const script = join(agentDir, 'fake-pi.mjs')
     const spawnLog = join(agentDir, 'spawn-session.log')
@@ -452,6 +472,9 @@ function useFakePi(
     const previousWait = process.env.FAKE_PI_WAIT
     const previousHold = process.env.FAKE_PI_HOLD
     const previousExitCode = process.env.FAKE_PI_EXIT_CODE
+    const previousOutput = process.env.FAKE_PI_OUTPUT
+    const previousStderr = process.env.FAKE_PI_STDERR
+    const previousReadyDir = process.env.FAKE_PI_READY_DIR
     process.argv[1] = script
     process.env.FAKE_PI_LOG = spawnLog
     if (opts.waitForRelease) process.env.FAKE_PI_WAIT = waitPath
@@ -460,6 +483,12 @@ function useFakePi(
     else delete process.env.FAKE_PI_HOLD
     if (opts.exitCode !== undefined) process.env.FAKE_PI_EXIT_CODE = String(opts.exitCode)
     else delete process.env.FAKE_PI_EXIT_CODE
+    if (opts.output !== undefined) process.env.FAKE_PI_OUTPUT = opts.output
+    else delete process.env.FAKE_PI_OUTPUT
+    if (opts.stderr !== undefined) process.env.FAKE_PI_STDERR = opts.stderr
+    else delete process.env.FAKE_PI_STDERR
+    if (opts.readyDir !== undefined) process.env.FAKE_PI_READY_DIR = opts.readyDir
+    else delete process.env.FAKE_PI_READY_DIR
     const releaseExit = () => {
         try {
             writeFileSync(holdPath, 'go')
@@ -488,6 +517,12 @@ function useFakePi(
         else process.env.FAKE_PI_HOLD = previousHold
         if (previousExitCode === undefined) delete process.env.FAKE_PI_EXIT_CODE
         else process.env.FAKE_PI_EXIT_CODE = previousExitCode
+        if (previousOutput === undefined) delete process.env.FAKE_PI_OUTPUT
+        else process.env.FAKE_PI_OUTPUT = previousOutput
+        if (previousStderr === undefined) delete process.env.FAKE_PI_STDERR
+        else process.env.FAKE_PI_STDERR = previousStderr
+        if (previousReadyDir === undefined) delete process.env.FAKE_PI_READY_DIR
+        else process.env.FAKE_PI_READY_DIR = previousReadyDir
     })
     const rearm = () => rmSync(waitPath, { force: true })
     return { spawnLog, release, rearm, releaseExit }
@@ -498,6 +533,245 @@ function spawnedSession(log: string): string | undefined {
     const value = readFileSync(log, 'utf-8').trim()
     return value.length > 0 ? value : undefined
 }
+
+test('a background settlement sends one custom message with row text but no report body', async t => {
+    const agentDir = tempAgentDir(t)
+    seedAgent(agentDir)
+    const output = `REPORT_START${'x'.repeat(2100)}REPORT_TAIL`
+    const fake = useFakePi(t, agentDir, { waitForRelease: true, output })
+    const { subagent, tools, sendMessages, entries } = await loadDispatch()
+    sendMessages.length = 0
+    entries.length = 0
+
+    const result = await subagent.execute(
+        'tool-call-notify',
+        { agent: 'worker', task: 'notify me' },
+        undefined,
+        undefined,
+        makeCtx(agentDir)
+    )
+    const details = result.details as { asyncId?: string; asyncDir?: string }
+    assert.ok(details.asyncId)
+    assert.ok(details.asyncDir)
+    fake.release()
+
+    const sent = await waitFor(
+        () => (sendMessages.length > 0 ? sendMessages[0] : undefined),
+        'the settlement message'
+    )
+    const shortId = details.asyncId.slice(-8)
+    assert.equal(sendMessages.length, 1, 'one message per drain')
+    assert.equal(sent.message.customType, 'subagent-notify')
+    assert.equal(sent.message.display, false)
+    assert.deepEqual(sent.options, { deliverAs: 'steer', triggerTurn: true })
+    assert.equal(sent.message.details.notifications.length, 1)
+    const item = sent.message.details.notifications[0]
+    assert.equal(item.agent, 'worker')
+    assert.equal(item.status, 'succeeded')
+    assert.equal(item.asyncToken, details.asyncDir)
+    assert.equal(
+        item.content,
+        `Background task completed: **worker**\n\nRetention-managed async directory: ${details.asyncDir}`
+    )
+    assert.equal(item.notification?.shortId, shortId)
+    // Row-facing text keeps the capped report body.
+    assert.ok(item.notification?.text.includes(`${output.slice(0, 2000)}...`))
+    assert.equal(item.notification?.text.includes('REPORT_TAIL'), false)
+    // Model-facing content carries no report body, only the collect hint.
+    assert.match(
+        sent.message.content,
+        new RegExp(`^Background subagent ${shortId} \\(worker\\) finished\\.`)
+    )
+    assert.ok(sent.message.content.includes('1 turn'))
+    assert.ok(
+        sent.message.content.includes(
+            `Call subagent_collect { id: "${shortId}" } for the full result.`
+        )
+    )
+    assert.ok(
+        sent.message.content.includes('If you already collected this id, no action is needed.')
+    )
+    assert.equal(sent.message.content.includes('REPORT_START'), false)
+    assert.equal(sent.message.content.includes('REPORT_TAIL'), false)
+    assert.equal(
+        entries.some(entry => entry.customType === 'subagent-notify'),
+        false,
+        'no settlement entry is appended'
+    )
+
+    const collect = tools.get('subagent_collect')
+    assert.ok(collect, 'the collect tool was registered')
+    const collected = textOf(
+        await collect.execute(
+            'tool-call-collect',
+            { id: shortId },
+            undefined,
+            undefined,
+            makeCtx(agentDir)
+        )
+    )
+    assert.ok(collected.includes('REPORT_START'))
+    assert.ok(collected.includes('REPORT_TAIL'))
+})
+
+test('a failed settlement keeps the failure report in row text and out of model text', async t => {
+    const agentDir = tempAgentDir(t)
+    seedAgent(agentDir)
+    const fake = useFakePi(t, agentDir, {
+        waitForRelease: true,
+        exitCode: 1,
+        output: 'PARTIAL_BODY',
+        stderr: 'DIAGNOSTIC_LINE',
+    })
+    const { subagent, tools, sendMessages, entries } = await loadDispatch()
+    sendMessages.length = 0
+    entries.length = 0
+
+    const result = await subagent.execute(
+        'tool-call-notify-failed',
+        { agent: 'worker', task: 'fail me' },
+        undefined,
+        undefined,
+        makeCtx(agentDir)
+    )
+    const { asyncId } = result.details as { asyncId?: string }
+    assert.ok(asyncId)
+    fake.release()
+
+    const sent = await waitFor(
+        () => (sendMessages.length > 0 ? sendMessages[0] : undefined),
+        'the failure settlement message'
+    )
+    const shortId = asyncId.slice(-8)
+    assert.equal(sendMessages.length, 1)
+    const item = sent.message.details.notifications[0]
+    assert.equal(item.status, 'failed')
+    assert.match(item.notification?.text ?? '', /Agent "worker" failed\./)
+    assert.ok(item.notification?.text.includes('DIAGNOSTIC_LINE'))
+    assert.ok(item.notification?.text.includes('PARTIAL_BODY'))
+    assert.match(
+        sent.message.content,
+        new RegExp(`^Background subagent ${shortId} \\(worker\\) failed\\.`)
+    )
+    assert.ok(sent.message.content.includes(`/subagents resume ${shortId}`))
+    assert.ok(
+        sent.message.content.includes(
+            `Call subagent_collect { id: "${shortId}" } for the full result.`
+        )
+    )
+    assert.ok(
+        sent.message.content.includes('If you already collected this id, no action is needed.')
+    )
+    assert.equal(sent.message.content.includes('DIAGNOSTIC_LINE'), false)
+    assert.equal(sent.message.content.includes('PARTIAL_BODY'), false)
+    assert.equal(sent.message.content.includes('Agent "worker" failed.'), false)
+    assert.equal(
+        entries.some(entry => entry.customType === 'subagent-notify'),
+        false
+    )
+
+    const collect = tools.get('subagent_collect')
+    assert.ok(collect, 'the collect tool was registered')
+    const collected = textOf(
+        await collect.execute(
+            'tool-call-collect',
+            { id: shortId },
+            undefined,
+            undefined,
+            makeCtx(agentDir)
+        )
+    )
+    assert.match(collected, /Agent "worker" failed\./)
+    assert.ok(collected.includes('DIAGNOSTIC_LINE'))
+    assert.ok(collected.includes('PARTIAL_BODY'))
+})
+
+test('settlements within the drain window coalesce into one message with two items', async t => {
+    const agentDir = tempAgentDir(t)
+    seedAgent(agentDir)
+    const readyDir = join(agentDir, 'ready')
+    mkdirSync(readyDir)
+    const fake = useFakePi(t, agentDir, {
+        waitForRelease: true,
+        output: 'COALESCED_REPORT',
+        readyDir,
+    })
+    const { subagent, sendMessages, entries } = await loadDispatch()
+    sendMessages.length = 0
+    entries.length = 0
+
+    const run = () =>
+        subagent.execute(
+            'tool-call-coalesce',
+            { agent: 'worker', task: 'coalesce' },
+            undefined,
+            undefined,
+            makeCtx(agentDir)
+        )
+    const [first, second] = await Promise.all([run(), run()])
+    const firstId = (first.details as { asyncId?: string }).asyncId
+    const secondId = (second.details as { asyncId?: string }).asyncId
+    assert.ok(firstId)
+    assert.ok(secondId)
+    assert.notEqual(firstId, secondId)
+    await waitFor(
+        () => (readdirSync(readyDir).length >= 2 ? true : undefined),
+        'both children waiting at the release point'
+    )
+    fake.release()
+
+    const sent = await waitFor(
+        () => (sendMessages.length > 0 ? sendMessages[0] : undefined),
+        'the coalesced message'
+    )
+    assert.equal(sendMessages.length, 1, 'both settlements fit one drain')
+    const notifications = sent.message.details.notifications
+    assert.equal(notifications.length, 2)
+    assert.deepEqual(
+        new Set(notifications.map(item => item.notification?.shortId)),
+        new Set([firstId.slice(-8), secondId.slice(-8)])
+    )
+    for (const item of notifications) {
+        assert.ok(item.notification?.text.includes('COALESCED_REPORT'))
+    }
+    assert.equal(sent.message.content.split('\n\nBackground subagent ').length, 2)
+    assert.equal(sent.message.content.includes('COALESCED_REPORT'), false)
+    assert.equal(
+        entries.some(entry => entry.customType === 'subagent-notify'),
+        false
+    )
+})
+
+test('a stale-epoch settlement sends no message and writes no entry', async t => {
+    const agentDir = tempAgentDir(t)
+    seedAgent(agentDir)
+    const fake = useFakePi(t, agentDir, { waitForRelease: true })
+    const { subagent, sendMessages, entries } = await loadDispatch()
+    sendMessages.length = 0
+    entries.length = 0
+
+    const result = await subagent.execute(
+        'tool-call-stale',
+        { agent: 'worker', task: 'stale settlement' },
+        undefined,
+        undefined,
+        makeCtx(agentDir)
+    )
+    const { asyncId } = result.details as { asyncId?: string }
+    assert.ok(asyncId)
+    advanceSessionEpoch()
+    fake.release()
+    await waitFor(
+        () => (existsFile(join(agentDir, 'subagents', `${asyncId}.pid`)) ? undefined : true),
+        'the stale child exit'
+    )
+    await new Promise(resolve => setTimeout(resolve, 150))
+    assert.equal(sendMessages.length, 0)
+    assert.equal(
+        entries.some(entry => entry.customType === 'subagent-notify'),
+        false
+    )
+})
 
 test('a background spawn writes its transcript inside the run directory and keeps it on success', async t => {
     const agentDir = tempAgentDir(t)
@@ -1006,6 +1280,7 @@ function stubExtensionApi(events = createControlBus()): unknown {
         registerToolRenderer: () => {},
         on: () => {},
         appendEntry: () => {},
+        sendMessage: () => {},
         events,
     }
 }

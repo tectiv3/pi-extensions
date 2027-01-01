@@ -407,51 +407,38 @@ spawn-time background runs are not convertible (`b` refuses with a notice).
 
 ### Completion notifications
 
-On settlement (success or failure) the result is stored in memory and a notification
-message is delivered to the model at the parent's next turn (after its current
-assistant turn and its tool calls):
+On settlement (success or failure) the result is stored in memory and one custom message
+is delivered at the parent's next turn (after its current assistant turn and its tool
+calls) through `pi.sendMessage({ customType: 'subagent-notify', content, display: false,
+details: { notifications } }, { deliverAs: 'steer', triggerTurn: true })`.
 
-- **Success** — a header with the short id and agent, the final output truncated to 2000
-  chars, the usage line, and a `Call subagent_collect { id: "<full id>" }` hint.
-- **Failure** — the failure report and a resume hint instead of the output.
+The message has two halves:
 
-Settlements within 100 ms of each other are coalesced into a single notification listing
-every id; settlements further apart arrive as separate turns. No notice is sent once the
-result is collected or superseded; a late notice for an already-collected result says no
-action is needed.
+- **`content` (model-facing wake text)** — one per-run block, blocks joined by `\n\n`,
+  naming the short id and agent, the usage line on success or the resume hint on failure,
+  and `Call subagent_collect { id: "<shortId>" } for the full result.` plus the
+  already-collected note. It carries no final output and no failure report: the report
+  reaches the model only through `subagent_collect`, which returns the full result (or
+  `formatFailureReport`).
+- **`details.notifications`** — one item per settled run in the batch. Each item is the
+  former `SubagentTerminalNoticeData` shape: `{ agent, status: 'succeeded' | 'failed' |
+  'aborted', asyncToken, content, notification: { shortId, text } }`. `content` is the
+  tracker text verbatim (first line `Background task
+  (completed|failed|stopped): **<agent>**`, final line `Retention-managed async
+  directory: <token>`). `notification.text` is the row-facing parent notification the
+  host rendered before: header, capped final output (2000 chars) or the failure report,
+  usage line, resume hint, and the collect lines.
 
-#### Async settlement notice
+Settlements within 100 ms of each other are coalesced into a single message with N blocks
+in `content` and N items in `details.notifications`; settlements further apart arrive as
+separate turns. No message is sent once the result is collected or superseded; a late
+message for an already-collected result says no action is needed.
 
-Alongside that model-facing notification, every settled background run appends exactly one
-`subagent-notify` **session entry** (`pi.appendEntry`) to the parent transcript. A tracker
-driving runs from its own UI has no tool result to read — the spawn call returned at spawn
-time and this run settles later — so the notice is the only durable terminal marker it can
-clear the run on.
+No `subagent-notify` session entry (`pi.appendEntry`) is written any more. The entry
+renderer (`createTerminalNoticeRenderer`) remains registered only so transcripts from
+older builds still render their entries.
 
-Entries are the off-context channel, which is why the notice lives there: the host converts
-any custom *message* into a user-role LLM message on the next turn regardless of its
-`display` flag, while `sessionEntryToContextMessages` returns `[]` for `type: 'custom'`.
-The notice is therefore persisted for replay, is not a user-role message, and costs no
-context. It is visible in the TUI only through the renderer registered for the type
-(`createTerminalNoticeRenderer`): status + agent and the async token collapsed, the tracker
-payload verbatim on expand. A session running a pi build without that renderer shows
-nothing at all.
-
-Entry `data`:
-
-- `agent`, `status` (`succeeded` | `failed` | `aborted`), `asyncToken`.
-- `content` — the tracker text verbatim: first line
-  `Background task (completed|failed|stopped): **<agent>**`, final line
-  `Retention-managed async directory: <token>`.
-- `notification` (optional) — `{ shortId, text }`: this run's block of the parent's
-  completion notification as built at settlement. It is not a delivery receipt: the
-  parent's notification batches runs settled together and drops a run whose result was
-  already collected or superseded by a resume before the batch went out.
-
-A consumer reading the parent transcript must read the entry's `data.content`; the notice is
-no longer a `custom_message` entry and fires no `custom_message` event.
-
-The token is `<agentDir>/subagents/<id>.async` — a correlation key that must be
+The `asyncToken` is `<agentDir>/subagents/<id>.async` — a correlation key that must be
 derivable from the run id alone (a replay rebuilds it from the transcript). It is a real
 directory, holding the run's transcript. The spawn side reports the path on the tool
 result's `details.asyncDir`, next to `details.asyncId` (the full run id); a consumer keys
@@ -460,19 +447,18 @@ details carry `asyncSessionFile`, the transcript the child writes (it may not ex
 so a consumer can follow live progress without deriving the path.
 
 Nothing else in that directory is a settlement channel. A background spawn's tool call
-returns at spawn time, so the `subagent-notify` entry is the only record of how the run
-ended, and it survives in the parent transcript — which is what a consumer that started
-after the run finished has to read. Children die with the pi process that spawned them,
-so no live channel needs to outlive it. A live consumer in the same process uses the
+returns at spawn time, so the `subagent-notify` custom message is the only record of how
+the run ended. Children die with the pi process that spawned them, so no live channel
+needs to outlive it. A live consumer in the same process uses the
 [control channel](#programmatic-control-service) instead.
 
 Two behaviours a consumer must tolerate:
 
 - The header always reads `Background task …`, even for a foreground run the user sent to
   the background mid-flight with the manager view's `b` key.
-- A settlement arriving after `session_shutdown` writes no `subagent-notify` entry: the
-  run's session epoch is stale, so the entry — the only channel that lands in a
-  transcript — is suppressed, and the run leaves no terminal record anywhere.
+- A settlement arriving after `session_shutdown` sends no `subagent-notify` message: the
+  run's session epoch is stale, so the settlement is suppressed and the run leaves no
+  terminal record anywhere.
 
 Retention: one sweep per pi process, 60 s after the extension first loads (session
 replacement does not re-evaluate the module). It looks only at
@@ -746,5 +732,5 @@ resume hint:
   obeys it, so the tool result says only "not yet in effect"
 - **L11 — a hard kill leaves no settlement record**: when pi itself is SIGKILLed (or loses
   power) neither the shutdown handler nor the exit hook runs, so no `subagent-notify`
-  entry is written and nothing reports the outcome. The run directory is still reclaimed:
+  message is sent and nothing reports the outcome. The run directory is still reclaimed:
   its child is gone, so the sweep deletes it 30 days after its last activity.

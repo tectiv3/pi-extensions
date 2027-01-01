@@ -48,9 +48,11 @@ import { type AgentConfig, type AgentScope, discoverAgents } from './agents.ts'
 import {
     asyncRunToken,
     buildTerminalNotice,
+    buildTerminalNoticeMessage,
     createTerminalNoticeRenderer,
     emitTerminalNotice,
     SUBAGENT_NOTIFY_CUSTOM_TYPE,
+    type SubagentTerminalNoticeData,
     type TerminalNoticeSink,
     type TerminalRunStatus,
 } from './async-notice.ts'
@@ -583,34 +585,6 @@ function backgroundRunAsyncToken(subagentId: string): string {
     return asyncRunToken(getSubagentsDir(), subagentId)
 }
 
-// One terminal notice per settled background run, whatever ended it (exit,
-// error, abort). The entry is session-scoped on purpose: a run from a torn-down
-// session must not write into its replacement's transcript.
-export function emitBackgroundSettlement(
-    id: string,
-    agent: string,
-    status: TerminalRunStatus,
-    runEpoch: number,
-    // The notification the parent receives. Passed in because it is built from
-    // the run's messages and usage, which this module never sees.
-    notification?: string
-): void {
-    if (isCurrentSessionRun(runEpoch)) {
-        const pi = latestPi
-        emitTerminalNotice(
-            pi && entryOnlySink(pi),
-            buildTerminalNotice({
-                agent,
-                status,
-                asyncToken: backgroundRunAsyncToken(id),
-                ...(notification
-                    ? { notification: { shortId: shortSubagentId(id), text: notification } }
-                    : {}),
-            })
-        )
-    }
-}
-
 // One shot per extension load. Retention is housekeeping for directories nothing
 // in this process references any more, so a single delayed pass is enough; the
 // timer must not keep the process alive.
@@ -628,15 +602,18 @@ function scheduleAsyncRetentionSweep(): void {
     timer.unref()
 }
 
-// Narrowed on purpose: the notice goes to the session as an off-context entry,
-// so giving this module the full API would keep sendMessage reachable.
-function entryOnlySink(pi: ExtensionAPI): TerminalNoticeSink {
-    return { appendEntry: (customType, data) => pi.appendEntry(customType, data) }
+// Narrowed on purpose: the drain sends exactly one custom message; the row
+// payload rides in `details` instead of a session entry.
+function settlementSink(pi: ExtensionAPI): TerminalNoticeSink {
+    return { sendMessage: (message, options) => pi.sendMessage(message, options) }
 }
 
-// One self-contained per-id block for the completion notification (spec
-// 1.2.3). The short id is the only id source for the model; suffix resolution
-// makes it interchangeable with the full id within this session.
+function backgroundSettlementStatus(result: SingleResult): TerminalRunStatus {
+    if (result.aborted) return 'aborted'
+    return isFailedResult(result) ? 'failed' : 'succeeded'
+}
+
+// Row-facing per-id block: keeps the report body for host-rendered rows.
 function buildBackgroundNotification(result: SingleResult): string {
     const shortId = shortSubagentId(result.subagentId)
     if (isFailedResult(result)) {
@@ -666,6 +643,38 @@ function buildBackgroundNotification(result: SingleResult): string {
     return result.resumeNote ? `${notification}\n\n${result.resumeNote}` : notification
 }
 
+// Model-facing wake text: the report reaches the model only through collect.
+function buildBackgroundWakeText(result: SingleResult): string {
+    const shortId = shortSubagentId(result.subagentId)
+    const failed = isFailedResult(result)
+    const lines = [
+        failed
+            ? `Background subagent ${shortId} (${result.agent}) ${
+                  result.aborted ? 'aborted' : 'failed'
+              }.`
+            : `Background subagent ${shortId} (${result.agent}) finished.`,
+    ]
+    if (failed) {
+        if (formatResumeHint(result)) lines.push(`/subagents resume ${shortId}`)
+    } else {
+        lines.push(formatUsageStats(result.usage, result.model))
+    }
+    lines.push(`Call subagent_collect { id: "${shortId}" } for the full result.`)
+    lines.push('If you already collected this id, no action is needed.')
+    if (result.resumeNote) lines.push(result.resumeNote)
+    return lines.filter(Boolean).join('\n\n')
+}
+
+function buildBackgroundNotificationItem(result: SingleResult): SubagentTerminalNoticeData {
+    const shortId = shortSubagentId(result.subagentId)
+    return buildTerminalNotice({
+        agent: result.agent,
+        status: backgroundSettlementStatus(result),
+        asyncToken: backgroundRunAsyncToken(result.subagentId),
+        notification: { shortId, text: buildBackgroundNotification(result) },
+    }).data
+}
+
 function enqueueBackgroundNotification(result: SingleResult): void {
     notifyQueue.push(result)
     if (!notifyDrainTimer) {
@@ -674,7 +683,7 @@ function enqueueBackgroundNotification(result: SingleResult): void {
     }
 }
 
-// One notification per drain covering every block enqueued since the last drain
+// One message per drain covering every block enqueued since the last drain
 // (kill-sweeps settle within ms of each other → one message, one turn of N
 // parallel subagent_collect calls). The snapshot AND clear happen before the
 // send: a block enqueued mid-drain sees no pending timer and arms a fresh one
@@ -685,14 +694,16 @@ function drainBackgroundNotifications(): void {
     notifyQueue = []
     const liveBatch = batch.filter(r => backgroundResults.get(r.subagentId) === r)
     if (liveBatch.length === 0) return
-    const text = liveBatch.map(buildBackgroundNotification).join('\n\n')
-    try {
-        latestPi?.sendUserMessage(text, { deliverAs: 'steer' })
-    } catch (err) {
+    const message = buildTerminalNoticeMessage(
+        liveBatch.map(buildBackgroundNotificationItem),
+        liveBatch.map(buildBackgroundWakeText).join('\n\n')
+    )
+    const pi = latestPi
+    emitTerminalNotice(pi && settlementSink(pi), message, err => {
         subagentDebugLog(
             `[subagent:background] notify failed: ${err instanceof Error ? err.message : String(err)}`
         )
-    }
+    })
 }
 
 // Ring-buffer push: cap retained events so long-running children cannot grow
@@ -3044,18 +3055,6 @@ async function runSingleAgent(
             // further resume read. A legacy `<id>.jsonl` sits outside the run
             // directory and keeps the success cleanup.
             const retentionOwnsTranscript = sessionPath === sessionAsyncPath
-            // Before the cleanup below, deliberately: the notice is the run's
-            // terminal record, so it has to reach the transcript while the run is
-            // still the most recent thing in it.
-            if (backgrounded) {
-                emitBackgroundSettlement(
-                    subagentId,
-                    currentResult.agent,
-                    status,
-                    runEpoch,
-                    buildBackgroundNotification(currentResult)
-                )
-            }
             settledRunOutcomes.set(subagentId, {
                 status,
                 agent: spawnMeta.agent,
@@ -4385,8 +4384,9 @@ export default function (pi: ExtensionAPI) {
     }
     scheduleAsyncRetentionSweep()
     if (entryRendererPi !== pi) {
-        // Text wraps the lines to the terminal width: the main screen throws on
-        // an over-wide line from a custom entry renderer.
+        // Kept for replaying `subagent-notify` entries written by older builds;
+        // settlements are custom messages now. Text wraps the lines to the
+        // terminal width: the main screen throws on an over-wide line.
         pi.registerEntryRenderer(
             SUBAGENT_NOTIFY_CUSTOM_TYPE,
             createTerminalNoticeRenderer(lines => new Text(lines.join('\n'), 0, 0))

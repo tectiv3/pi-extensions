@@ -1,21 +1,16 @@
 /**
- * Settlement notice for background runs, in the format their consumers read.
+ * Settlement notice for background runs: one custom message per coalesced drain.
  *
- * A background spawn returns at spawn time, so this entry is the only record of
- * how the run ended: the outcome on its first line, the async token naming the
- * run directory in its body. Nothing else on disk is a settlement channel.
+ * A background spawn returns at spawn time, so this message is the only record
+ * of how the run ended and the only wake-up that tells the model to collect it.
+ * The message content is model-facing and carries no report body; each item in
+ * `details.notifications` keeps the tracker text verbatim (consumers match it
+ * in the transcript) plus the row-facing `notification` block so hosts can
+ * render exactly what the old parent notification showed.
  *
- * A wording or token drift silently strands the run as running in a consumer
- * that matches on it, with no error anywhere.
- *
- * The notice is a session entry (`pi.appendEntry`), not a message. The host
- * turns every custom message into a user-role LLM message on the following
- * turn, while `sessionEntryToContextMessages` returns [] for `type: "custom"` —
- * so an entry is persisted for replay and never reaches the model.
- * Inspectability therefore comes from the renderer registered for
- * SUBAGENT_NOTIFY_CUSTOM_TYPE (see createTerminalNoticeRenderer), and the
- * `notification` field carries this run's block of the parent's notification so a host can show
- * the settlement as a row rather than the user-role message that mirrors it.
+ * The message is a `pi.sendMessage` custom message (`display: false`), not a
+ * session entry. The entry renderer below is retained only so `subagent-notify`
+ * entries persisted by earlier builds still replay.
  */
 
 import type { Component } from '@earendil-works/pi-tui'
@@ -27,8 +22,9 @@ export const SUBAGENT_NOTIFY_CUSTOM_TYPE = 'subagent-notify'
 export type TerminalRunStatus = 'succeeded' | 'failed' | 'aborted'
 
 /**
- * Entry payload. `content` is the tracker-facing text verbatim, so a consumer
- * matches strings in the transcript rather than a rendering of them.
+ * Per-run settlement payload. `content` is the tracker-facing text verbatim,
+ * so a consumer matches strings in the transcript rather than a rendering of
+ * them.
  */
 export interface SubagentTerminalNoticeData {
     agent: string
@@ -36,9 +32,8 @@ export interface SubagentTerminalNoticeData {
     asyncToken: string
     content: string
     /**
-     * What the parent was told, for hosts that render settlement as a row instead
-     * of the mirrored user message. Optional: transcripts written before this
-     * field exist replay without it.
+     * What the parent was told, for hosts that render settlement as a row.
+     * Optional only so transcripts written before this field replay without it.
      */
     notification?: SubagentNoticeSummary
 }
@@ -63,9 +58,24 @@ export interface SubagentTerminalNotice {
     data: SubagentTerminalNoticeData
 }
 
-/** The minimum of pi's ExtensionAPI this module writes through: entries only. */
+export interface SubagentNotifyDetails {
+    notifications: SubagentTerminalNoticeData[]
+}
+
+/** The single custom message the coalesced drain sends. */
+export interface SubagentNotifyMessage {
+    customType: typeof SUBAGENT_NOTIFY_CUSTOM_TYPE
+    content: string
+    display: false
+    details: SubagentNotifyDetails
+}
+
+/** The minimum of pi's ExtensionAPI this module writes through: one message. */
 export interface TerminalNoticeSink {
-    appendEntry<T = unknown>(customType: string, data?: T): void
+    sendMessage(
+        message: SubagentNotifyMessage,
+        options: { deliverAs: 'steer'; triggerTurn: true }
+    ): void
 }
 
 export interface TerminalNoticeInput {
@@ -111,18 +121,32 @@ export function buildTerminalNotice(input: TerminalNoticeInput): SubagentTermina
     }
 }
 
-/** Persists the notice; returns false when no session is attached or the host refuses it. */
+export function buildTerminalNoticeMessage(
+    notifications: SubagentTerminalNoticeData[],
+    content: string
+): SubagentNotifyMessage {
+    return {
+        customType: SUBAGENT_NOTIFY_CUSTOM_TYPE,
+        content,
+        display: false,
+        details: { notifications },
+    }
+}
+
+/** Sends the notice; returns false when no host is attached or the host refuses it. */
 export function emitTerminalNotice(
     sink: TerminalNoticeSink | undefined,
-    notice: SubagentTerminalNotice
+    message: SubagentNotifyMessage,
+    onError?: (error: unknown) => void
 ): boolean {
     if (!sink) return false
     try {
-        sink.appendEntry(notice.customType, notice.data)
+        sink.sendMessage(message, { deliverAs: 'steer', triggerTurn: true })
         return true
-    } catch {
+    } catch (error) {
         // A tracker notice is bookkeeping: it must never break the exit path that
         // reports the run's real outcome.
+        onError?.(error)
         return false
     }
 }

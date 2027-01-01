@@ -3,7 +3,7 @@
  * run's child writes its pi session file, and the retention unit for that file.
  *
  * It holds no live channel. Completion reaches the parent through the
- * `subagent-notify` entry (async-notice.ts), and a controller that needs a run's
+ * `subagent-notify` custom message (async-notice.ts), and a controller that needs a run's
  * state asks the in-process control service (index.ts) rather than reading this
  * directory itself: a child dies with the pi process that spawned it, so nothing
  * in here has to outlive that process as a status record.

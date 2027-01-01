@@ -3,8 +3,10 @@ import test from 'node:test'
 import {
     asyncRunToken,
     buildTerminalNotice,
+    buildTerminalNoticeMessage,
     createTerminalNoticeRenderer,
     emitTerminalNotice,
+    type SubagentNotifyMessage,
     type SubagentTerminalNotice,
     type SubagentTerminalNoticeData,
     type TerminalNoticeSink,
@@ -79,7 +81,7 @@ test('asyncRunToken derives the token from the run id alone', () => {
     assert.equal(asyncRunToken('/d', 'a'), '/d/a.async')
 })
 
-test('success writes the exact tracker payload as the entry data', () => {
+test('success writes the exact tracker payload as the item data', () => {
     const notice = buildTerminalNotice({
         agent: 'scout',
         status: 'succeeded',
@@ -161,49 +163,76 @@ test('a malformed notification makes the entry unreadable rather than misleading
     assert.match(lines.join('\n'), /unreadable entry entry-1/)
 })
 
-// Compile-time half of the off-context proof: a sink that gained sendMessage
-// (or any other context-writing member) would flip this to true and fail tsc.
-type SinkWritesContext = 'sendMessage' extends keyof TerminalNoticeSink ? true : false
-const sinkWritesContext: SinkWritesContext = false
+test('the coalesced message carries one content string and the notifications array', () => {
+    const items: SubagentTerminalNoticeData[] = (
+        ['succeeded', 'failed', 'aborted'] as const
+    ).map(
+        status =>
+            buildTerminalNotice({
+                agent: 'scout',
+                status,
+                asyncToken: TOKEN,
+                notification: { shortId: 'a4b2c11', text: `row for ${status}` },
+            }).data
+    )
+    const message = buildTerminalNoticeMessage(items, 'wake block one\n\nwake block two')
+    assert.deepEqual(message, {
+        customType: 'subagent-notify',
+        content: 'wake block one\n\nwake block two',
+        display: false,
+        details: { notifications: items },
+    })
+})
 
-test('every terminal status is persisted, appendEntry-only, once per call', () => {
-    assert.equal(sinkWritesContext, false)
-    for (const status of ['succeeded', 'failed', 'aborted'] as const) {
-        const notice = buildTerminalNotice({ agent: 'scout', status, asyncToken: TOKEN })
-        const written: Array<{ customType: string; data: unknown }> = []
-        const sink: TerminalNoticeSink = {
-            appendEntry: (customType: string, data?: unknown) =>
-                written.push({ customType, data }),
-        }
-        // The sink is structurally entry-only: there is no sendMessage to call.
-        assert.deepEqual(Object.keys(sink), ['appendEntry'])
-        assert.equal('sendMessage' in sink, false)
-
-        assert.equal(emitTerminalNotice(sink, notice), true)
-        assert.equal(written.length, 1)
-        assert.equal(written[0].customType, 'subagent-notify')
-        assert.deepEqual(written[0].data, notice.data)
+test('emission sends one steer/triggerTurn custom message and never an entry', () => {
+    const message: SubagentNotifyMessage = buildTerminalNoticeMessage(
+        [
+            buildTerminalNotice({
+                agent: 'scout',
+                status: 'succeeded',
+                asyncToken: TOKEN,
+            }).data,
+        ],
+        'wake'
+    )
+    const calls: Array<{ message: SubagentNotifyMessage; options: unknown }> = []
+    const sink: TerminalNoticeSink = {
+        sendMessage: (sent, options) => calls.push({ message: sent, options }),
     }
+    // The sink is structurally message-only: there is no appendEntry to call.
+    assert.deepEqual(Object.keys(sink), ['sendMessage'])
+    assert.equal(emitTerminalNotice(sink, message), true)
+    assert.equal(calls.length, 1)
+    assert.deepEqual(calls[0].message, message)
+    assert.deepEqual(calls[0].options, { deliverAs: 'steer', triggerTurn: true })
 })
 
 test('an absent or rejecting host never throws out of the emit', () => {
-    const notice = buildTerminalNotice({
-        agent: 'scout',
-        status: 'succeeded',
-        asyncToken: TOKEN,
-    })
-    assert.equal(emitTerminalNotice(undefined, notice), false)
+    const message = buildTerminalNoticeMessage(
+        [
+            buildTerminalNotice({
+                agent: 'scout',
+                status: 'succeeded',
+                asyncToken: TOKEN,
+            }).data,
+        ],
+        'wake'
+    )
+    assert.equal(emitTerminalNotice(undefined, message), false)
+    const errors: unknown[] = []
     assert.equal(
         emitTerminalNotice(
             {
-                appendEntry: () => {
+                sendMessage: () => {
                     throw new Error('host not ready')
                 },
             },
-            notice
+            message,
+            error => errors.push(error)
         ),
         false
     )
+    assert.equal(errors.length, 1)
 })
 
 test('the renderer draws the status, the agent and the token for every status', () => {

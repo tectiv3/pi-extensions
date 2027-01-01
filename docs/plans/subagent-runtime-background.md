@@ -30,9 +30,10 @@ semantics this feature reuses at runtime.
   - `onUpdate` streaming stops (the tool call has returned);
   - when the child exits, the existing background settlement path runs
     (`settleBackgroundRun`: store in `backgroundResults`, coalesced completion
-    notification, footer refresh; plus the `subagent-notify` settlement entry,
-    which is replayed from the parent transcript), and `subagent_collect`
-    delivers the result.
+    notification, footer refresh), and `subagent_collect` delivers the result.
+    The settlement is one `pi.sendMessage` custom message (`subagent-notify`,
+    `display: false`) whose `details.notifications` carries the per-run tracker
+    item.
   The child's transcript lives in the same run directory: a spawn-time background
   run is spawned with `--session <asyncDir>/transcript.jsonl`, so the 30-day
   sweep deletes it with the run. Success keeps the transcript and a `.meta`
@@ -67,9 +68,10 @@ semantics this feature reuses at runtime.
   same moment the user presses `b` settles through the normal exit path.
 - **finalizeExit exactly once, never inline for the backgrounded path.** The
   post-exit bookkeeping (exitCode/wasAborted assignment, status computation,
-  pid removal, success-cleanup vs meta rewrite, `backgrounded → emitBackgroundSettlement`
-  (the off-context `subagent-notify` entry) and `backgrounded → settleBackgroundRun`,
+  pid removal, success-cleanup vs meta rewrite, `backgrounded → settleBackgroundRun`,
   the `returning:` debug log) is factored into a local `finalizeExit(exitCode)`.
+  No settlement session entry is written; the coalesced drain sends one
+  `subagent-notify` custom message per batch.
   The runtime-backgrounded branch returns the marker result
   (`{ …currentResult, runtimeBackgrounded: true }`) immediately and runs
   `finalizeExit` ONLY from the `exitCodePromise` continuation (`.catch`-guarded,
@@ -117,9 +119,10 @@ semantics this feature reuses at runtime.
    row shows the `bg` badge and stays in RUNNING.
 3. Escape after the conversion does NOT kill the child (footer keeps it);
    manager `x` still kills it, and it settles as a failure notification.
-4. Child exit after the conversion → coalesced completion notification fires and
-   exactly one `subagent-notify` settlement entry is appended (visible via its entry
-   renderer, absent from model context); `subagent_collect` returns the full result and clears the entry.
+4. Child exit after the conversion → coalesced completion notification fires as
+   one `subagent-notify` custom message (`display: false`, `details.notifications`
+   with one item); no settlement entry is appended; `subagent_collect` returns the
+   full result and clears the stored result.
 5. `b` on a parallel task, chain step, `/subagents resume` spawn, or
    spawn-time background row → refusal notice.
 6. `b` twice on the same row → "already backgrounded"; `b` on a row whose child
